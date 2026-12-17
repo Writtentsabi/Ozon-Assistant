@@ -19,7 +19,6 @@ import {
 	Bot,
 	webhookCallback
 } from 'grammy';
-import textToSpeech from '@google-cloud/text-to-speech';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -27,11 +26,11 @@ const PORT = process.env.PORT || 3000;
 const CHAT_MODEL = process.env.CHAT_MODEL || "gemini-2.5-flash";
 const IMAGE_MODEL = process.env.IMAGE_MODEL || "gemini-2.5-flash-image";
 const ROUTER_MODEL = process.env.ROUTER_MODEL || "gemini-2.5-flash-lite";
+const FISH_TTS_MODEL = process.env.FISH_TTS_MODEL || "fish-audio/s3-pro:free";
 
 const ai = new GoogleGenAI( {
 	apiKey: process.env.GEMINI_API_KEY
 });
-const ttsClient = new textToSpeech.TextToSpeechClient();
 
 // --- JSON FILE PERSISTENT HISTORY SETUP ---
 const historyFile = path.join(process.cwd(), 'chat_history.json');
@@ -230,7 +229,8 @@ CORE RULES:
 1. Every response MUST consist of two distinct sections:
 - <div class="thought">...your reasoning...</div>
 - FINAL RESPONSE in HTML (p, ul, strong, a).
-2. Do NOT wrap your entire response inside markdown code blocks. Return pure raw string.`;
+2. Do NOT wrap your entire response inside markdown code blocks. Return pure raw string.
+3. Whenever you describe or indicate voice tone, emotion, delivery, or vocal style, format it strictly in square brackets as "[περιγραφή]" (for example: [ήρεμα], [ενθουσιωδώς], [φιλικά], [σοβαρά]).`;
 
 const ROUTER_SYSTEM_INSTRUCTION = `You are an intent classification routing assistant for the OxyZen Web Browser.
 Analyze the user's latest request in the context of the conversation history and classify their intent into EXACTLY ONE of the following uppercase decisions:
@@ -247,7 +247,7 @@ Analyze the user's latest request in the context of the conversation history and
 - COOKIES: Explicit command to enable, disable, or toggle cookie settings (true/false).
 - PASSWORDS: Explicit command to enable or disable password saving settings (true/false).
 - DEVELOPER_SETTINGS: Explicit command to toggle developer mode / Eruda console (true/false).
-- VPN: Explicit command to change VPN protection mode (off, default, or family).
+- VPN: Explicit command to change VPN protection mode (off, default, family).
 - VISUAL: Explicit command to change the visual presentation of tabs and bookmarks (cards, titles).
 - TEXT: ANY general question, factual inquiry, conversation, search query, or topic lookup.`;
 
@@ -760,7 +760,6 @@ app.post('/api/chat', async (req, res) => {
 			"qwen/qwen-2.5-72b-instruct:free"
 		];
 
-		// Βήμα 1: Αποστολή στο OpenRouter για ταξινόμηση πρόθεσης (Router) με fallback chain
 		const routerResponse = await fetch("https://openrouter.ai/api/v1/chat/completions", {
 			method: "POST",
 			headers: {
@@ -776,10 +775,12 @@ app.post('/api/chat', async (req, res) => {
 					type: "json_object"
 				},
 				messages: [{
-					role: 'system', content: ROUTER_SYSTEM_INSTRUCTION + " You MUST reply with a JSON object containing a 'decision' key with one of these uppercase strings: IMAGE, NAVIGATE, THEME, TOOLBAR, SEARCH_ENGINE, BOOKMARK, REMOVE_BOOKMARK, SCALE, JAVASCRIPT, COOKIES, PASSWORDS, DEVELOPER_SETTINGS, VPN, VISUAL, TEXT."
+					role: 'system',
+					content: ROUTER_SYSTEM_INSTRUCTION + " You MUST reply with a JSON object containing a 'decision' key with one of these uppercase strings: IMAGE, NAVIGATE, THEME, TOOLBAR, SEARCH_ENGINE, BOOKMARK, REMOVE_BOOKMARK, SCALE, JAVASCRIPT, COOKIES, PASSWORDS, DEVELOPER_SETTINGS, VPN, VISUAL, TEXT."
 				},
 					{
-						role: 'user', content: `Analyze user intent: "${prompt}"`
+						role: 'user',
+						content: `Analyze user intent: "${prompt}"`
 					}]
 		}),
 			signal: AbortSignal.timeout(10000)
@@ -794,7 +795,6 @@ app.post('/api/chat', async (req, res) => {
 		decision = "TEXT";
 	}
 
-	// Αν η απόφαση είναι ρύθμιση ή πλοήγηση (UI action)
 	if (["NAVIGATE", "THEME", "TOOLBAR", "SEARCH_ENGINE", "BOOKMARK", "REMOVE_BOOKMARK", "SCALE", "JAVASCRIPT", "COOKIES", "PASSWORDS", "DEVELOPER_SETTINGS", "VPN", "VISUAL"].includes(decision)) {
 		let fieldsInstruction = "";
 		switch (decision) {
@@ -828,10 +828,12 @@ app.post('/api/chat', async (req, res) => {
 					type: "json_object"
 				},
 				messages: [{
-					role: 'system', content: `Extract required JSON parameters for action ${decision}. ${fieldsInstruction} Return strictly JSON.`
+					role: 'system',
+					content: `Extract required JSON parameters for action ${decision}. ${fieldsInstruction} Return strictly JSON.`
 				},
 					{
-						role: 'user', content: prompt
+						role: 'user',
+						content: prompt
 					}]
 		}),
 			signal: AbortSignal.timeout(10000)
@@ -941,7 +943,6 @@ app.post('/api/chat', async (req, res) => {
 	});
 }
 
-// Αν είναι απλή συνομιλία (TEXT)
 const openRouterResponse = await fetch("https://openrouter.ai/api/v1/chat/completions", {
 	method: "POST",
 	headers: {
@@ -954,10 +955,12 @@ const openRouterResponse = await fetch("https://openrouter.ai/api/v1/chat/comple
 		models: freeModelsChain,
 		route: "fallback",
 		messages: [{
-			role: 'system', content: SYSTEM_INSTRUCTION
+			role: 'system',
+			content: SYSTEM_INSTRUCTION
 	},
 		{
-			role: 'user', content: prompt
+			role: 'user',
+			content: prompt
 		}]
 	}),
 	signal: AbortSignal.timeout(12000)
@@ -1258,7 +1261,8 @@ if (imagesPayload.length > 0) {
 imagesPayload.forEach(imgBase64 => {
 messageParts.push({
 inlineData: {
-data: imgBase64, mimeType
+data: imgBase64,
+mimeType
 }
 });
 });
@@ -1277,12 +1281,14 @@ let cleanResponse = response.text
 if (!cleanResponse) cleanResponse = response.text;
 
 conversationHistory.push({
-role: 'user', parts: [{
+role: 'user',
+parts: [{
 text: promptForAi
 }]
 });
 conversationHistory.push({
-role: 'model', parts: [{
+role: 'model',
+parts: [{
 text: cleanResponse
 }]
 });
@@ -1310,7 +1316,7 @@ app.post('/api/github-webhook', async (req, res) => {
 const event = req.headers['x-github-event'];
 const payload = req.body;
 
-if (!payload || !process.env.USER_TELEGRAM_TARGET_GROUP_ID && !process.env.TELEGRAM_TARGET_GROUP_ID) {
+if (!payload || (!process.env.USER_TELEGRAM_TARGET_GROUP_ID && !process.env.TELEGRAM_TARGET_GROUP_ID)) {
 return res.status(400).send('Missing payload or Telegram target group configuration.');
 }
 
@@ -1346,7 +1352,8 @@ const bot = new Bot(telegramToken);
 
 await bot.api.sendMessage(
 targetGroup,
-messageText, {
+messageText,
+{
 message_thread_id: targetThreadId,
 parse_mode: 'Markdown',
 link_preview_options: {
@@ -1363,6 +1370,7 @@ return res.status(500).send('Internal Server Error');
 }
 });
 
+// --- TTS SETUP (ONLY OpenRouter fish-audio/s3-pro:free) ---
 const ttsCacheDir = path.join(os.tmpdir(), 'oxyzen_tts_cache');
 if (!fs.existsSync(ttsCacheDir)) {
 try {
@@ -1374,9 +1382,47 @@ console.error("Failed to create TTS cache dir:", e);
 }
 }
 
+function sanitizeTextForTts(rawText) {
+return String(rawText)
+.replace(/<div class="thought">[\s\S]*?<\/div>/gi, ' ')
+.replace(/<\/?[^>]+(>|$)/g, ' ')
+.replace(/\s+/g, ' ')
+.trim();
+}
+
+async function synthesizeWithFishAudio(cleanText, format = 'mp3') {
+if (!process.env.OPENROUTER_API_KEY) {
+throw new Error('Missing OPENROUTER_API_KEY');
+}
+
+const response = await fetch('https://openrouter.ai/api/v1/audio/speech', {
+method: 'POST',
+headers: {
+'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
+'Content-Type': 'application/json',
+'HTTP-Referer': 'https://oxyzen.browser',
+'X-Title': 'OxyZen Browser'
+},
+body: JSON.stringify({
+model: FISH_TTS_MODEL,
+input: cleanText,
+response_format: format
+}),
+signal: AbortSignal.timeout(15000)
+});
+
+if (!response.ok) {
+const errText = await response.text().catch(() => '');
+throw new Error(`OpenRouter Fish Audio TTS error (${response.status}): ${errText}`);
+}
+
+const arrayBuffer = await response.arrayBuffer();
+return Buffer.from(arrayBuffer);
+}
+
 app.post('/api/tts', async (req, res) => {
 const {
-text, voice
+text
 } = req.body;
 
 if (!text) {
@@ -1385,10 +1431,16 @@ error: "Missing text parameter"
 });
 }
 
+const cleanText = sanitizeTextForTts(text);
+if (!cleanText) {
+return res.status(400).json({
+error: "Text is empty after sanitization"
+});
+}
+
 try {
-const selectedVoice = voice || 'el-GR-Neural2-A';
-const hashInput = `${selectedVoice}_${text}`;
-const textHash = crypto.createHash('md5').update(hashInput).digest('hex');
+const cacheKey = `${FISH_TTS_MODEL}_${cleanText}`;
+const textHash = crypto.createHash('md5').update(cacheKey).digest('hex');
 const cachedFilePath = path.join(ttsCacheDir, `${textHash}.mp3`);
 
 if (fs.existsSync(cachedFilePath)) {
@@ -1400,32 +1452,17 @@ res.set({
 return res.send(cachedBuffer);
 }
 
-const request = {
-input: {
-text: text
-},
-voice: {
-languageCode: selectedVoice.split('-').slice(0, 2).join('-'),
-name: selectedVoice
-},
-audioConfig: {
-audioEncoding: 'MP3'
-},
-};
+const audioBuffer = await synthesizeWithFishAudio(cleanText, 'mp3');
 
-const [response] = await ttsClient.synthesizeSpeech(request);
-
-fs.writeFileSync(cachedFilePath, response.audioContent);
-
+fs.writeFileSync(cachedFilePath, audioBuffer);
 res.set({
 'Content-Type': 'audio/mpeg',
-'Content-Length': response.audioContent.length
+'Content-Length': audioBuffer.length
 });
-
-return res.send(response.audioContent);
+return res.send(audioBuffer);
 
 } catch (error) {
-console.error("Google Cloud TTS Error:", error);
+console.error("Fish Audio TTS Error:", error);
 return res.status(500).json({
 error: "Failed to generate audio",
 details: error.message || String(error)
