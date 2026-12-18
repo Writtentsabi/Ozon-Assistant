@@ -55,6 +55,25 @@ const saveHistoryToFile = (historyObj) => {
 	}
 };
 
+const normalizeSessionEntry = (entry) => {
+	if (!entry) {
+		return {
+			title: null,
+			messages: []
+		};
+	}
+	if (Array.isArray(entry)) {
+		return {
+			title: null,
+			messages: entry
+		};
+	}
+	return {
+		title: entry.title || null,
+		messages: Array.isArray(entry.messages) ? entry.messages: []
+	};
+};
+
 // --- RATE LIMITING ---
 const limiter = rateLimit( {
 	windowMs: 15 * 60 * 1000,
@@ -267,6 +286,29 @@ const buildSchema = (properties, requiredKeys = []) => ({
 	required: requiredKeys
 });
 
+async function generateSessionTitle(promptText, modelText) {
+	const baseText = String(promptText || modelText || '').replace(/<[^>]+>/g, ' ').trim();
+	if (!baseText) return 'Νέα συνομιλία';
+
+	try {
+		const res = await withTimeout(
+			ai.models.generateContent({
+				model: ROUTER_MODEL,
+				contents: `User: "${promptText || ''}"\nAssistant: "${String(modelText || '').replace(/<[^>]+>/g, ' ').slice(0, 300)}"`,
+				config: {
+					systemInstruction: "Create a concise conversation title in the same language as the user (maximum 4-5 words). Output plain text only, no quotes or HTML.",
+					temperature: 0.2
+				}
+			}),
+			5000
+		);
+		const cleaned = (res.text || '').replace(/<[^>]+>/g, '').replace(/["\n\r]/g, '').trim();
+		if (cleaned) return cleaned.slice(0, 80);
+	} catch (_) {}
+
+	return baseText.slice(0, 45).trim();
+}
+
 // OXYZEN BROWSER & GOOGLE PLAY ENDPOINTS
 app.get('/api/play-store/release-notes', async (req, res) => {
 	try {
@@ -283,6 +325,25 @@ app.get('/api/play-store/release-notes', async (req, res) => {
 	}
 });
 
+// --- CHAT SESSION HISTORY ENDPOINT ---
+app.get('/api/chat/history/:sessionId', (req, res) => {
+	const {
+		sessionId
+	} = req.params;
+	if (!sessionId) {
+		return res.status(400).json({
+			error: "Missing sessionId"
+		});
+	}
+	const allHistories = loadHistoryFromFile();
+	const normalized = normalizeSessionEntry(allHistories[sessionId]);
+	return res.json({
+		sessionId,
+		title: normalized.title,
+		history: normalized.messages
+	});
+});
+
 // --- API CHAT ENDPOINT ---
 app.post('/api/chat', async (req, res) => {
 	const {
@@ -293,7 +354,7 @@ app.post('/api/chat', async (req, res) => {
 		aspectRatio,
 		stream
 	} = req.body;
-	const currentSession = sessionId || 'default_session';
+	const currentSession = sessionId || `anon_${crypto.randomUUID()}`;
 
 	if (!prompt && (!images || images.length === 0)) {
 		return res.status(400).json({
@@ -303,7 +364,8 @@ app.post('/api/chat', async (req, res) => {
 
 	try {
 		const allHistories = loadHistoryFromFile();
-		const sessionMessages = allHistories[currentSession] || [];
+		const normalizedSession = normalizeSessionEntry(allHistories[currentSession]);
+		const sessionMessages = normalizedSession.messages;
 
 		const safeHistory = sessionMessages.map(msg => ({
 			role: msg.role,
@@ -404,6 +466,8 @@ app.post('/api/chat', async (req, res) => {
 
 			return res.json({
 				success: true,
+				sessionId: currentSession,
+				title: normalizedSession.title,
 				text: "Here is your requested image:",
 				images: generatedImages,
 				token: imgRes.usageMetadata?.totalTokenCount || 0
@@ -646,6 +710,8 @@ app.post('/api/chat', async (req, res) => {
 
 		return res.json({
 			...uiResponses[decision],
+			sessionId: currentSession,
+			title: normalizedSession.title,
 			token: uiRes.usageMetadata?.totalTokenCount || 0
 		});
 
@@ -676,27 +742,33 @@ app.post('/api/chat', async (req, res) => {
 
 	messageParts.push(finalPrompt);
 
-	const updateHistoryFile = (userPartsList, modelText) => {
-		if (!allHistories[currentSession]) {
-			allHistories[currentSession] = [];
+	const updateHistoryFile = async (userPromptText, modelText) => {
+		const currentEntry = normalizeSessionEntry(allHistories[currentSession]);
+		let sessionTitle = currentEntry.title;
+
+		if (!sessionTitle) {
+			sessionTitle = await generateSessionTitle(userPromptText, modelText);
 		}
-		allHistories[currentSession].push({
+
+		currentEntry.messages.push({
 			role: 'user',
 			parts: [{
-				text: prompt
+				text: userPromptText || ''
 			}]
 		});
-		allHistories[currentSession].push({
+		currentEntry.messages.push({
 			role: 'model',
 			parts: [{
 				text: modelText
 			}]
 		});
 
-		if (allHistories[currentSession].length > 20) {
-			allHistories[currentSession] = allHistories[currentSession].slice(-20);
-		}
+		allHistories[currentSession] = {
+			title: sessionTitle,
+			messages: currentEntry.messages
+		};
 		saveHistoryToFile(allHistories);
+		return sessionTitle;
 	};
 
 	if (stream) {
@@ -721,7 +793,7 @@ app.post('/api/chat', async (req, res) => {
 		res.write(`data: [DONE]\n\n`);
 		res.end();
 
-		updateHistoryFile(prompt, fullText);
+		await updateHistoryFile(prompt, fullText);
 		return;
 	}
 
@@ -731,10 +803,12 @@ app.post('/api/chat', async (req, res) => {
 	const response = await withTimeout(chatPromise, CHAT_TIMEOUT_MS);
 	const responseText = response.text;
 
-	updateHistoryFile(prompt, responseText);
+	const sessionTitle = await updateHistoryFile(prompt, responseText);
 
 	return res.json({
 		text: responseText,
+		sessionId: currentSession,
+		title: sessionTitle,
 		token: response.usageMetadata?.totalTokenCount || 0
 	});
 }
@@ -938,6 +1012,7 @@ app.post('/api/chat', async (req, res) => {
 
 	return res.json({
 		...uiResponses[decision],
+		sessionId: currentSession,
 		token: 0,
 		fallbackUsed: true
 	});
@@ -955,12 +1030,10 @@ const openRouterResponse = await fetch("https://openrouter.ai/api/v1/chat/comple
 		models: freeModelsChain,
 		route: "fallback",
 		messages: [{
-			role: 'system',
-			content: SYSTEM_INSTRUCTION
+			role: 'system', content: SYSTEM_INSTRUCTION
 	},
 		{
-			role: 'user',
-			content: prompt
+			role: 'user', content: prompt
 		}]
 	}),
 	signal: AbortSignal.timeout(12000)
@@ -976,6 +1049,7 @@ const fallbackText = openRouterData.choices?.[0]?.message?.content || "No respon
 
 return res.json({
 text: fallbackText,
+sessionId: currentSession,
 token: 0,
 fallbackUsed: true,
 fallbackModel: openRouterData.model || "openrouter-free-chain"
@@ -1210,7 +1284,6 @@ const sentMsg = await ctx.reply(releaseMsg, {
 parse_mode: 'Markdown'
 });
 await ctx.api.pinChatMessage(chatId, sentMsg.message_id);
-
 } catch (relErr) {
 console.error("Release fetch error:", relErr);
 await ctx.reply("⚠️ Failure getting release notes from Play Store API.");
@@ -1261,8 +1334,7 @@ if (imagesPayload.length > 0) {
 imagesPayload.forEach(imgBase64 => {
 messageParts.push({
 inlineData: {
-data: imgBase64,
-mimeType
+data: imgBase64, mimeType
 }
 });
 });
