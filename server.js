@@ -28,6 +28,13 @@ const IMAGE_MODEL = process.env.IMAGE_MODEL || "gemini-2.5-flash-image";
 const ROUTER_MODEL = process.env.ROUTER_MODEL || "gemini-2.5-flash-lite";
 const FISH_TTS_MODEL = process.env.FISH_TTS_MODEL || "fish-audio/s3-pro:free";
 
+// --- MEMORY LIMITS (Render Free: ~512 MB instance, ~258 MB heap) ---
+const MAX_HISTORY_MESSAGES = Number(process.env.MAX_HISTORY_MESSAGES || 40);
+const MAX_TRANSCRIPT_CHARS = Number(process.env.MAX_TRANSCRIPT_CHARS || 30000);
+const MAX_IMAGES_PER_REQUEST = Number(process.env.MAX_IMAGES_PER_REQUEST || 4);
+const MAX_TELEGRAM_CHATS = Number(process.env.MAX_TELEGRAM_CHATS || 200);
+const MAX_TTS_CHARS = Number(process.env.MAX_TTS_CHARS || 4000);
+
 const ai = new GoogleGenAI( {
 	apiKey: process.env.GEMINI_API_KEY
 });
@@ -212,7 +219,11 @@ async function processYouTubeVideo(promptText) {
 		if (!fullTranscriptText) return null;
 
 		console.log("Transcript fetched successfully.");
-		return fullTranscriptText;
+		// Cap transcript size so a long video cannot blow up the heap
+		// when it is concatenated into the prompt.
+		return fullTranscriptText.length > MAX_TRANSCRIPT_CHARS
+			? fullTranscriptText.slice(0, MAX_TRANSCRIPT_CHARS)
+			: fullTranscriptText;
 
 	} catch (e) {
 		console.log("Error fetching YouTube transcript with Innertube:", e.message);
@@ -239,7 +250,7 @@ const safety = [{
 
 app.use(express.static('public'));
 app.use(express.json({
-	limit: '50mb'
+	limit: '10mb'
 }));
 
 const SYSTEM_INSTRUCTION = `Your name is Zen, you are the personal assistant for the OxyZen Browser.
@@ -367,7 +378,7 @@ app.post('/api/chat', async (req, res) => {
 		const normalizedSession = normalizeSessionEntry(allHistories[currentSession]);
 		const sessionMessages = normalizedSession.messages;
 
-		const safeHistory = sessionMessages.map(msg => ({
+		const safeHistory = sessionMessages.slice(-MAX_HISTORY_MESSAGES).map(msg => ({
 			role: msg.role,
 			parts: Array.isArray(msg.parts) ? msg.parts: [{
 				text: msg.content || msg.text || ''
@@ -434,7 +445,7 @@ app.post('/api/chat', async (req, res) => {
 			}];
 
 			if (Array.isArray(images)) {
-				images.forEach(imgBase64 => {
+				images.slice(0, MAX_IMAGES_PER_REQUEST).forEach(imgBase64 => {
 					currentParts.push({
 						inlineData: {
 							data: imgBase64,
@@ -730,7 +741,7 @@ app.post('/api/chat', async (req, res) => {
 
 	const messageParts = [];
 	if (Array.isArray(images) && images.length > 0) {
-		images.forEach(imgBase64 => {
+		images.slice(0, MAX_IMAGES_PER_REQUEST).forEach(imgBase64 => {
 			messageParts.push({
 				inlineData: {
 					data: imgBase64,
@@ -762,6 +773,12 @@ app.post('/api/chat', async (req, res) => {
 				text: modelText
 			}]
 		});
+
+		// Keep only the most recent messages so chat_history.json
+		// (loaded and stringified in full on every request) stays bounded.
+		if (currentEntry.messages.length > MAX_HISTORY_MESSAGES) {
+			currentEntry.messages = currentEntry.messages.slice(-MAX_HISTORY_MESSAGES);
+		}
 
 		allHistories[currentSession] = {
 			title: sessionTitle,
@@ -1369,6 +1386,12 @@ if (conversationHistory.length > MAX_HISTORY_LENGTH) {
 conversationHistory = conversationHistory.slice(-MAX_HISTORY_LENGTH);
 }
 
+// Evict oldest chats so the in-memory Map cannot grow without bound.
+if (!chatHistories.has(historyKey) && chatHistories.size >= MAX_TELEGRAM_CHATS) {
+const oldestKey = chatHistories.keys().next().value;
+if (oldestKey !== undefined) chatHistories.delete(oldestKey);
+}
+chatHistories.delete(historyKey);
 chatHistories.set(historyKey, conversationHistory);
 await ctx.reply(cleanResponse);
 
@@ -1510,6 +1533,12 @@ error: "Text is empty after sanitization"
 });
 }
 
+if (cleanText.length > MAX_TTS_CHARS) {
+return res.status(413).json({
+error: `Text too long for TTS (max ${MAX_TTS_CHARS} characters)`
+});
+}
+
 try {
 const cacheKey = `${FISH_TTS_MODEL}_${cleanText}`;
 const textHash = crypto.createHash('md5').update(cacheKey).digest('hex');
@@ -1541,5 +1570,17 @@ details: error.message || String(error)
 });
 }
 });
+
+// Periodic memory logging so heap growth is visible in Render logs
+// before it reaches the out-of-memory limit.
+setInterval(() => {
+const m = process.memoryUsage();
+console.log(
+`[memory] rss=${Math.round(m.rss / 1048576)}MB ` +
+`heapUsed=${Math.round(m.heapUsed / 1048576)}MB ` +
+`heapTotal=${Math.round(m.heapTotal / 1048576)}MB ` +
+`external=${Math.round(m.external / 1048576)}MB`
+);
+}, 10 * 60 * 1000).unref();
 
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
