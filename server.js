@@ -1090,6 +1090,7 @@ const AGENT_ACTIONS = [
   'search',
   'click',
   'type',
+  'autofill',
   'scroll',
   'back',
   'wait',
@@ -1105,6 +1106,7 @@ Choose exactly ONE next action:
 - search: search the web for query.
 - click: click elementId from the snapshot.
 - type: type text into elementId. Never type passwords, OTPs, payment data, card data, IBANs or other secrets.
+- autofill: when a sign-in form needs saved credentials, use this with elementId of the username/email/password field. Android Autofill fills them after the user picks the account; you never see the values. Do not use type for credentials.
 - scroll: direction up or down.
 - back: go back.
 - wait: wait for the page to load.
@@ -1116,7 +1118,7 @@ Rules:
 2. Work step by step and use observations. Do not claim success until the page or history verifies it.
 3. Prefer the shortest safe path. Do not repeat an action that already failed without changing strategy.
 4. Set requiresConfirmation=true before submitting forms, sending messages, signing in, creating accounts, booking, buying, paying, deleting, subscribing, changing account settings, or any irreversible/consequential action.
-5. Never ask the user for passwords, OTPs, payment details or other secrets. If such input is required, ask_user to tell them to enter it manually, or finish explaining the blocker.
+5. Never ask the user for passwords, OTPs, payment details or other secrets. If sign-in credentials are required, use autofill so Android Autofill fills them; for OTP/payment secrets, ask_user to tell them to enter it manually, or finish explaining the blocker. After autofill, signing in still needs requiresConfirmation=true on the click.
 6. For comparisons or research, open/search, read the relevant pages, then finish with concrete findings and source URLs in message.
 7. message should be a short progress update in the user's language. For finish, message is the final answer.
 8. Return only the structured JSON requested by the schema.`;
