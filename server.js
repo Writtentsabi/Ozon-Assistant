@@ -1755,4 +1755,55 @@ console.log(
 );
 }, 10 * 60 * 1000).unref();
 
+
+// OXYZEN UPDATE NOTIFIER: Play Store version + GitHub releases -> Telegram
+const UPDATE_STATE_FILE = 'update_state.json';
+function loadUpdateState() {
+try { return JSON.parse(fs.readFileSync(UPDATE_STATE_FILE, 'utf8')); } catch { return {}; }
+}
+function saveUpdateState(state) {
+try { fs.writeFileSync(UPDATE_STATE_FILE, JSON.stringify(state)); } catch (e) { console.error('[updates] state save failed', e.message); }
+}
+async function notifyTelegramUpdate(text) {
+if (!telegramToken || !TARGET_GROUP_ID) return;
+const bot = new Bot(telegramToken);
+await bot.api.sendMessage(TARGET_GROUP_ID, text, { message_thread_id: TOPIC_MAP.UPDATES });
+}
+async function checkPlayStoreUpdate(state) {
+const res = await fetch('https://play.google.com/store/apps/details?id=oxy.ozon.browser&hl=en', { headers: { 'User-Agent': 'Mozilla/5.0' } });
+if (!res.ok) throw new Error('Play HTTP ' + res.status);
+const html = await res.text();
+const match = html.match(/\[\[\["([0-9]+\.[0-9]+\.[0-9]+)"\]\]/);
+if (!match) throw new Error('Play version not found');
+const version = match[1];
+if (state.playVersion && state.playVersion !== version) {
+await notifyTelegramUpdate(`🚀 OxyZen Browser ${version} is now live on Google Play!\nhttps://play.google.com/store/apps/details?id=oxy.ozon.browser`);
+console.log('[updates] Play version', state.playVersion, '->', version);
+}
+state.playVersion = version;
+}
+async function checkGitHubReleases(state) {
+const headers = { 'User-Agent': 'Ozon-Assistant', Accept: 'application/vnd.github+json' };
+if (process.env.GITHUB_TOKEN) headers.Authorization = 'Bearer ' + process.env.GITHUB_TOKEN;
+const res = await fetch('https://api.github.com/repos/Writtentsabi/OxyZen-Browser/releases?per_page=5', { headers });
+if (res.status === 404) { console.log('[updates] GitHub releases need GITHUB_TOKEN (private repo)'); return; }
+if (!res.ok) throw new Error('GitHub HTTP ' + res.status);
+const releases = await res.json();
+for (const release of releases.reverse()) {
+if (state.githubReleaseId && release.id > state.githubReleaseId) {
+await notifyTelegramUpdate(`📦 New OxyZen Browser release: ${release.name || release.tag_name}\n${release.html_url}`);
+console.log('[updates] GitHub release', release.tag_name);
+}
+if (!state.githubReleaseId || release.id > state.githubReleaseId) state.githubReleaseId = release.id;
+}
+}
+async function checkOxyZenUpdates() {
+const state = loadUpdateState();
+try { await checkPlayStoreUpdate(state); } catch (e) { console.error('[updates] Play check failed:', e.message); }
+try { await checkGitHubReleases(state); } catch (e) { console.error('[updates] GitHub check failed:', e.message); }
+saveUpdateState(state);
+}
+setTimeout(checkOxyZenUpdates, 30 * 1000).unref();
+setInterval(checkOxyZenUpdates, 30 * 60 * 1000).unref();
+
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
