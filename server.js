@@ -34,6 +34,7 @@ const MAX_TRANSCRIPT_CHARS = Number(process.env.MAX_TRANSCRIPT_CHARS || 30000);
 const MAX_IMAGES_PER_REQUEST = Number(process.env.MAX_IMAGES_PER_REQUEST || 4);
 const MAX_TELEGRAM_CHATS = Number(process.env.MAX_TELEGRAM_CHATS || 200);
 const MAX_TTS_CHARS = Number(process.env.MAX_TTS_CHARS || 4000);
+const YOUTUBE_CHAT_TIMEOUT_MS = Number(process.env.YOUTUBE_CHAT_TIMEOUT_MS || 120000);
 
 const ai = new GoogleGenAI( {
 	apiKey: process.env.GEMINI_API_KEY
@@ -191,44 +192,154 @@ async function getYouTubeClient() {
 	return youtubeClient;
 }
 
-async function processYouTubeVideo(promptText) {
+function extractYouTubeVideo(promptText) {
 	if (!promptText) return null;
-	const ytRegex = /(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/;
-	const match = promptText.match(ytRegex);
+	const text = String(promptText);
+	const patterns = [
+		/(?:youtube\.com\/watch\?[^\s]*?\bv=)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/i,
+		/(?:youtu\.be\/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/i,
+		/(?:youtube\.com\/(?:shorts|live|embed|v)\/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/i
+	];
+	let videoId = null;
+	for (const pattern of patterns) {
+		const match = text.match(pattern);
+		if (match) { videoId = match[1]; break; }
+	}
+	if (!videoId) return null;
 
-	if (!match || !match[1]) return null;
-	const videoId = match[1];
+	let startSeconds = null;
+	const timeMatch = text.match(/[?&#](?:t|start)=([0-9]+h)?([0-9]+m)?([0-9]+s?)?/i);
+	if (timeMatch && (timeMatch[1] || timeMatch[2] || timeMatch[3])) {
+		startSeconds = (parseInt(timeMatch[1] || '0', 10) * 3600)
+			+ (parseInt(timeMatch[2] || '0', 10) * 60)
+			+ parseInt(timeMatch[3] || '0', 10);
+		if (!startSeconds) startSeconds = null;
+	}
+	return {
+		id: videoId,
+		url: `https://www.youtube.com/watch?v=${videoId}`,
+		startSeconds
+	};
+}
+
+function formatVideoDuration(totalSeconds) {
+	const seconds = Number(totalSeconds);
+	if (!Number.isFinite(seconds) || seconds <= 0) return null;
+	const h = Math.floor(seconds / 3600);
+	const m = Math.floor((seconds % 3600) / 60);
+	const sec = Math.floor(seconds % 60);
+	return h > 0
+		? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
+		: `${m}:${String(sec).padStart(2, '0')}`;
+}
+
+function formatTranscriptTimestamp(milliseconds) {
+	const totalSeconds = Math.max(0, Math.floor(Number(milliseconds || 0) / 1000));
+	return formatVideoDuration(totalSeconds) || '0:00';
+}
+
+async function getYouTubeContext(promptText) {
+	const video = extractYouTubeVideo(promptText);
+	if (!video) return null;
+
+	const context = {
+		...video,
+		title: null,
+		author: null,
+		duration: null,
+		description: null,
+		transcript: null,
+		metadataAvailable: false
+	};
 
 	try {
-		console.log("Fetching YouTube transcript via Innertube for video:", videoId);
+		console.log("Fetching YouTube metadata/transcript via Innertube for video:", video.id);
 		const youtube = await getYouTubeClient();
-		const info = await youtube.getInfo(videoId);
-		const transcriptData = await info.getTranscript();
+		const info = await youtube.getInfo(video.id);
+		const basic = info?.basic_info || {};
+		context.title = basic.title || null;
+		context.author = basic.author || null;
+		context.duration = formatVideoDuration(basic.duration);
+		context.description = basic.short_description
+			? String(basic.short_description).slice(0, 4000)
+			: null;
+		context.metadataAvailable = Boolean(context.title || context.author);
 
-		if (!transcriptData || !transcriptData.transcript || !transcriptData.transcript.content) {
-			console.log(`[Info] No transcripts/captions available for video ${videoId}.`);
-			return null;
+		try {
+			const transcriptData = await info.getTranscript();
+			const segments = transcriptData?.transcript?.content?.body?.initial_segments || [];
+			const lines = segments
+				.map(segment => {
+					const text = String(segment.snippet?.text || '').replace(/\s+/g, ' ').trim();
+					if (!text) return '';
+					const startMs = segment.start_ms ?? segment.start_time ?? segment.start ?? 0;
+					return `[${formatTranscriptTimestamp(startMs)}] ${text}`;
+				})
+				.filter(Boolean);
+			let transcript = lines.join('\n');
+			if (transcript.length > MAX_TRANSCRIPT_CHARS) {
+				const headLength = Math.floor(MAX_TRANSCRIPT_CHARS * 0.7);
+				const tailLength = MAX_TRANSCRIPT_CHARS - headLength;
+				transcript = transcript.slice(0, headLength)
+					+ '\n[... transcript truncated ...]\n'
+					+ transcript.slice(-tailLength);
+			}
+			context.transcript = transcript || null;
+		} catch (transcriptError) {
+			console.log(`[Info] No transcript available for video ${video.id}:`, transcriptError.message);
 		}
-
-		const segments = transcriptData.transcript.content.body?.initial_segments || [];
-		const fullTranscriptText = segments
-		.map(segment => segment.snippet?.text || '')
-		.filter(text => text.length > 0)
-		.join(' ');
-
-		if (!fullTranscriptText) return null;
-
-		console.log("Transcript fetched successfully.");
-		// Cap transcript size so a long video cannot blow up the heap
-		// when it is concatenated into the prompt.
-		return fullTranscriptText.length > MAX_TRANSCRIPT_CHARS
-			? fullTranscriptText.slice(0, MAX_TRANSCRIPT_CHARS)
-			: fullTranscriptText;
-
 	} catch (e) {
-		console.log("Error fetching YouTube transcript with Innertube:", e.message);
-		return null;
+		console.log("Error fetching YouTube metadata with Innertube:", e.message);
 	}
+	return context;
+}
+
+function isExplicitYouTubeNavigation(promptText) {
+	if (!promptText) return false;
+	const withoutUrl = String(promptText)
+		.replace(/https?:\/\/[^\s]+/gi, ' ')
+		.replace(/(?:www\.|m\.|music\.)?youtube\.com\/[^\s]+/gi, ' ')
+		.replace(/youtu\.be\/[^\s]+/gi, ' ');
+	return /(?:άνοιξ|ανοιξ|πήγαιν|πηγαιν|βάλε.*παίζ|βαλε.*παιζ|παίξ|παιξ|\bopen\b|\bplay\b|go to|navigate)/i.test(withoutUrl);
+}
+
+function buildYouTubePrompt(promptText, context) {
+	if (!context) return promptText || '';
+	const lines = [
+		'[YouTube video attached to this request]',
+		`URL: ${context.url}`
+	];
+	if (context.title) lines.push(`Title: ${context.title}`);
+	if (context.author) lines.push(`Channel: ${context.author}`);
+	if (context.duration) lines.push(`Duration: ${context.duration}`);
+	if (context.startSeconds) lines.push(`User link starts at: ${formatVideoDuration(context.startSeconds)}`);
+	if (context.description) lines.push(`Description:\n${context.description}`);
+	if (context.transcript) lines.push(`Transcript with timestamps:\n${context.transcript}`);
+	lines.push(
+		'Answer the user request using the attached video itself: what is actually shown on screen and what is heard. '
+		+ 'If the user only sent the link or asks what the video is/shows, identify it (title and channel when known), '
+		+ 'then describe the visual content and scene progression, the spoken/audio content, and the overall point, '
+		+ 'with useful timestamps when they help. Use the metadata and transcript above only as supporting evidence. '
+		+ 'Do not invent scenes, people, dialogue, or details that are not in the video. '
+		+ 'If direct video access is unavailable in this request, say so plainly and base the answer only on the metadata/transcript provided. '
+		+ 'Reply in the language of the user request; if the user sent only the link, use the language of the video title/transcript.'
+	);
+	lines.push(`User request: ${promptText || ''}`);
+	return lines.join('\n\n');
+}
+
+function youTubeVideoPart(context) {
+	return {
+		fileData: {
+			fileUri: context.url
+		}
+	};
+}
+
+function youTubeHistoryMarker(context) {
+	if (!context) return '';
+	const label = [context.title, context.author].filter(Boolean).join(' · ');
+	return `\n[YouTube video: ${label ? label + ' · ' : ''}${context.url}]`;
 }
 
 const safety = [{
@@ -366,6 +477,8 @@ app.post('/api/chat', async (req, res) => {
 		stream
 	} = req.body;
 	const currentSession = sessionId || `anon_${crypto.randomUUID()}`;
+	let youtubeContext = null;
+	let fallbackPrompt = prompt || '';
 
 	if (!prompt && (!images || images.length === 0)) {
 		return res.status(400).json({
@@ -385,12 +498,10 @@ app.post('/api/chat', async (req, res) => {
 			}]
 		}));
 
-		const videoTranscript = await processYouTubeVideo(prompt);
+		youtubeContext = await getYouTubeContext(prompt);
 
-		let finalPrompt = prompt || '';
-		if (videoTranscript) {
-			finalPrompt = `${prompt}\n\n[YouTube Video Transcript]:\n${videoTranscript}`;
-		}
+		let finalPrompt = youtubeContext ? buildYouTubePrompt(prompt, youtubeContext) : (prompt || '');
+		fallbackPrompt = finalPrompt;
 
 		const routerPromise = ai.models.generateContent({
 			model: ROUTER_MODEL,
@@ -424,7 +535,7 @@ app.post('/api/chat', async (req, res) => {
 			decision = "TEXT";
 		}
 
-		if (videoTranscript) {
+		if (youtubeContext && decision === "NAVIGATE" && !isExplicitYouTubeNavigation(prompt)) {
 			decision = "TEXT";
 		}
 
@@ -438,7 +549,7 @@ app.post('/api/chat', async (req, res) => {
 			});
 
 			const synthRes = await withTimeout(contextChat.sendMessage({
-				message: prompt
+				message: finalPrompt
 			}), GOOGLE_TIMEOUT_MS);
 			const currentParts = [{
 				text: synthRes.text.trim()
@@ -727,19 +838,10 @@ app.post('/api/chat', async (req, res) => {
 		});
 
 	} else {
-		const chat = ai.chats.create({
-			model: CHAT_MODEL,
-			history: safeHistory,
-			config: {
-				systemInstruction: SYSTEM_INSTRUCTION,
-				tools: [{
-					googleSearch: {}
-				}],
-				safetySettings: safety,
-		},
-		});
-
 	const messageParts = [];
+	if (youtubeContext) {
+		messageParts.push(youTubeVideoPart(youtubeContext));
+	}
 	if (Array.isArray(images) && images.length > 0) {
 		images.slice(0, MAX_IMAGES_PER_REQUEST).forEach(imgBase64 => {
 			messageParts.push({
@@ -788,7 +890,18 @@ app.post('/api/chat', async (req, res) => {
 		return sessionTitle;
 	};
 
-	if (stream) {
+	if (stream && !youtubeContext) {
+		const chat = ai.chats.create({
+			model: CHAT_MODEL,
+			history: safeHistory,
+			config: {
+				systemInstruction: SYSTEM_INSTRUCTION,
+				tools: [{
+					googleSearch: {}
+				}],
+				safetySettings: safety,
+			},
+		});
 		const responseStream = await chat.sendMessageStream({
 			message: messageParts
 		});
@@ -814,13 +927,48 @@ app.post('/api/chat', async (req, res) => {
 		return;
 	}
 
-	const chatPromise = chat.sendMessage({
-		message: messageParts
-	});
-	const response = await withTimeout(chatPromise, CHAT_TIMEOUT_MS);
-	const responseText = response.text;
+	const sendChatOnce = async (parts) => {
+		const chat = ai.chats.create({
+			model: CHAT_MODEL,
+			history: safeHistory,
+			config: {
+				systemInstruction: SYSTEM_INSTRUCTION,
+				...(youtubeContext ? {} : { tools: [{ googleSearch: {} }] }),
+				safetySettings: safety,
+			},
+		});
+		return withTimeout(
+			chat.sendMessage({ message: parts }),
+			youtubeContext ? YOUTUBE_CHAT_TIMEOUT_MS : CHAT_TIMEOUT_MS
+		);
+	};
 
-	const sessionTitle = await updateHistoryFile(prompt, responseText);
+	let response;
+	try {
+		response = await sendChatOnce(messageParts);
+	} catch (videoError) {
+		if (!youtubeContext) throw videoError;
+		console.log('Direct YouTube video analysis failed, retrying with metadata/transcript only:', videoError.message);
+		const fallbackParts = messageParts
+			.filter(part => !(part && typeof part === 'object' && part.fileData))
+			.map(part => typeof part === 'string'
+				? part + '\n\n[Direct video access failed for this request. Use only the metadata/transcript above and say that you could not watch the frames.]'
+				: part);
+		response = await sendChatOnce(fallbackParts);
+	}
+	const responseText = response.text;
+	const historyPrompt = (prompt || '') + youTubeHistoryMarker(youtubeContext);
+	const sessionTitle = await updateHistoryFile(historyPrompt, responseText);
+
+	if (stream) {
+		res.setHeader('Content-Type', 'text/event-stream');
+		res.setHeader('Cache-Control', 'no-cache');
+		res.setHeader('Connection', 'keep-alive');
+		res.write(`data: ${JSON.stringify({ text: responseText })}\n\n`);
+		res.write(`data: [DONE]\n\n`);
+		res.end();
+		return;
+	}
 
 	return res.json({
 		text: responseText,
@@ -1500,25 +1648,13 @@ imagesPayload.push(base64Img);
 }
 
 const promptForAi = cleanPrompt || userPrompt;
-const videoTranscript = await processYouTubeVideo(promptForAi);
-let finalPrompt = promptForAi;
-if (videoTranscript) {
-finalPrompt = `${promptForAi}\n\n[YouTube Video Transcript]:\n${videoTranscript}`;
-}
-
-const chat = ai.chats.create({
-model: CHAT_MODEL,
-history: conversationHistory,
-config: {
-systemInstruction: `Your name is Zen, you are the personal assistant for OxyZen and community manager.`,
-tools: [{
-googleSearch: {}
-}],
-safetySettings: safety,
-},
-});
+const youtubeContext = await getYouTubeContext(promptForAi);
+let finalPrompt = youtubeContext ? buildYouTubePrompt(promptForAi, youtubeContext) : promptForAi;
 
 const messageParts = [];
+if (youtubeContext) {
+messageParts.push(youTubeVideoPart(youtubeContext));
+}
 if (imagesPayload.length > 0) {
 imagesPayload.forEach(imgBase64 => {
 messageParts.push({
@@ -1530,9 +1666,35 @@ data: imgBase64, mimeType
 }
 messageParts.push(finalPrompt || "Describe this image.");
 
-const response = await withTimeout(chat.sendMessage({
-message: messageParts
-}), CHAT_TIMEOUT_MS);
+const sendTelegramChatOnce = async (parts) => {
+const chat = ai.chats.create({
+model: CHAT_MODEL,
+history: conversationHistory,
+config: {
+systemInstruction: `Your name is Zen, you are the personal assistant for OxyZen and community manager.`,
+...(youtubeContext ? {} : { tools: [{ googleSearch: {} }] }),
+safetySettings: safety,
+},
+});
+return withTimeout(
+chat.sendMessage({ message: parts }),
+youtubeContext ? YOUTUBE_CHAT_TIMEOUT_MS : CHAT_TIMEOUT_MS
+);
+};
+
+let response;
+try {
+response = await sendTelegramChatOnce(messageParts);
+} catch (videoError) {
+if (!youtubeContext) throw videoError;
+console.log('Direct YouTube video analysis failed on Telegram, retrying with metadata/transcript only:', videoError.message);
+const fallbackParts = messageParts
+.filter(part => !(part && typeof part === 'object' && part.fileData))
+.map(part => typeof part === 'string'
+? part + '\n\n[Direct video access failed for this request. Use only the metadata/transcript above and say that you could not watch the frames.]'
+: part);
+response = await sendTelegramChatOnce(fallbackParts);
+}
 
 let cleanResponse = response.text
 .replace(/<div class="thought">[\s\S]*?<\/div>/gi, '')
@@ -1544,7 +1706,7 @@ if (!cleanResponse) cleanResponse = response.text;
 conversationHistory.push({
 role: 'user',
 parts: [{
-text: promptForAi
+text: promptForAi + youTubeHistoryMarker(youtubeContext)
 }]
 });
 conversationHistory.push({
