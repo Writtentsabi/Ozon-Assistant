@@ -1,41 +1,31 @@
 <!DOCTYPE html>
-
-<html>
-
-	<head>
-
-		<link rel="icon" type="images/x-icon" href="favicon.ico">
-
-		<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/4.7.0/css/font-awesome.min.css">
-
-		<link rel="stylesheet" href="style.css">
-
-		<script type="module" src="client.js"></script>
-
-		<link rel="stylesheet" href="leaflet.css">
-
-		<script src="leaflet.js"></script>
-
-		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-
-	</head>
-
-	<body>
-
-		<ul class="prompt-list"></ul>
-
-		<div class="input-widget" id="input">
-
-			<input type="text" id="search" class="input-text" name="search">
-
-			<button id="ask" class="input-button" name="submit"><i class="fa fa-envelope"></i></button>
-
-			<button id="image" class="input-button" name="submit"><i class="fa fa-image"></i></button>
-			
-			<input type="file" id="image-upload" accept="image/*" style="display: none;">
-
-		</div>
-
-	</body>
-
+<html lang="el">
+<head>
+<meta charset="utf-8">
+<title>Zen · OxyZen Browser</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Zen, ο βοηθός του OxyZen Browser.">
+<link rel="icon" type="image/x-icon" href="favicon.ico">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/4.7.0/css/font-awesome.min.css">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="leaflet.css">
+<script src="leaflet.js"></script>
+<script type="module" src="client.js"></script>
+</head>
+<body>
+<header class="zen-header">
+  <div class="eyebrow">OXYZEN BROWSER · ZEN</div>
+  <h1>Zen</h1>
+  <p class="subtitle">Ρώτα, στείλε εικόνα ή σύνδεσμο βίντεο.</p>
+</header>
+<main>
+  <ul class="prompt-list"></ul>
+</main>
+<div class="input-widget" id="input">
+  <input type="text" id="search" class="input-text" name="search" autocomplete="off">
+  <button id="ask" class="input-button primary" name="submit" aria-label="Αποστολή"><i class="fa fa-paper-plane"></i></button>
+  <button id="image" class="input-button" name="submit" aria-label="Εικόνα"><i class="fa fa-image"></i></button>
+  <input type="file" id="image-upload" accept="image/*" style="display:none">
+</div>
+</body>
 </html>

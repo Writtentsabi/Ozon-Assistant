@@ -1,208 +1,27 @@
-/* 1. ΦΟΡΤΩΣΗ ΤΗΣ ΓΡΑΜΜΑΤΟΣΕΙΡΑΣ 'Handjet' */
-@font-face {
-	font-family: 'Handjet';
-	src: url('fonts/Handjet.ttf') format('truetype');
-	font-weight: 700;
-	font-style: normal;
-	font-display: swap;
-}
-
-/* 2. ΦΟΡΤΩΣΗ ΤΗΣ ΓΡΑΜΜΑΤΟΣΕΙΡΑΣ 'Pixelify Sans' */
-@font-face {
-	font-family: 'Pixelify Sans';
-	src: url('fonts/PixelifySans.ttf') format('truetype');
-	font-weight: 700;
-	font-style: normal;
-	font-display: swap;
-}
-
-/* ΥΛΙΚΟ ΘΕΜΑ (Material Design) - ΦΩΤΕΙΝΗ ΛΕΙΤΟΥΡΓΙΑ (LIGHT MODE) */
-:root, [data-theme="light"] {
-	/* Backgrounds (Surfaces) */
-	--background: #FFFFFF;
-	--background-box: #F5F5F5;
-	--background-smallbox: #E0E0E0;
-
-	/* Text/Primary Colors */
-	--text-normal: #000000;
-	--text-title: #2196F3;
-	--text-article: #2196F3;
-	--text-subtitle: #1976D2;
-
-	/* Shadows */
-	--shadow-box: #00000040;
-}
-
-/* ΥΛΙΚΟ ΘΕΜΑ (Material Design) - ΣΚΟΤΕΙΝΗ ΛΕΙΤΟΥΡΓΙΑ (DARK MODE) */
-@media (prefers-color-scheme: dark) {
-	:root {
-		/* Backgrounds (Surfaces) */
-		--background: #121212;
-		--background-box: #1E1E1E;
-		--background-smallbox: #2C2C2C;
-
-		/* Text/Primary Colors */
-		--text-normal: #FFFFFF;
-		--text-title: #64B5F6;
-		--text-article: #64B5F6;
-		--text-subtitle: #2196F3;
-
-		/* Shadows */
-		--shadow-box: #000000;
-	}
-}
-
-/* Εξαναγκασμένο Dark Mode από τον Zen Client */
-[data-theme="dark"] {
-	/* Backgrounds (Surfaces) */
-	--background: #121212;
-	--background-box: #1E1E1E;
-	--background-smallbox: #2C2C2C;
-
-	/* Text/Primary Colors */
-	--text-normal: #FFFFFF;
-	--text-title: #64B5F6;
-	--text-article: #64B5F6;
-	--text-subtitle: #2196F3;
-
-	/* Shadows */
-	--shadow-box: #000000;
-}
-
-body {
-	background-color: var(--background);
-	margin: 0;
-}
-
-.input-text, .input-button {
-	display: flex;
-	border-radius: 20px;
-	position: center;
-	text-align: center;
-	margin: .5rem;
-	color: var(--text-subtitle);
-	padding: .5rem;
-	filter: drop-shadow(2px 2px 4px var(--shadow-box));
-	font-family: "Handjet";
-	font-size: clamp(.25rem, 2.5vmin + .25rem, 2.5rem);
-	font-weight: bold;
-	justify-content: center;
-	background-color: var(--background-smallbox);
-}
-
-.user-prompt, .input-widget {
-	background-color: var(--background-box);
-}
-
-.input-widget {
-	position: fixed;
-	bottom: 0;
-	width: 100%;
-	display: flex;
-	justify-content: center;
-	opacity: 0.75;
-}
-
-.input-text {
-	width: 90%;
-}
-
-.input-button {
-	width: auto;
-}
-
-/* --- SHIMMER EFFECT FOR EDITTEXT --- */
-@keyframes shimmer {
-  0% {
-    background-position: -200% 0;
-  }
-  100% {
-    background-position: 200% 0;
-  }
-}
-
-.input-text.shimmering {
-  background: linear-gradient(
-    90deg,
-    var(--background-smallbox) 25%,
-    var(--background-box) 50%,
-    var(--background-smallbox) 75%
-  );
-  background-size: 200% 100%;
-  animation: shimmer 1.5s infinite linear;
-  cursor: wait;
-}
-
-.prompt-list {
-	list-style-type: none;
-	font-family: "Handjet";
-	display: flex;
-	flex-flow: column nowrap;
-	overflow: auto;
-	grid-gap: .5rem;
-	transition: opacity 0.2s ease-in-out;
-}
-
-/* Το γενικό li-κοντέινερ για κάθε μήνυμα */
-.prompt-list > li {
-	display: block;
-	font-family: "Handjet";
-	font-size: clamp(0.5rem, 3vmin + 0.5rem, 2rem);
-	color: var(--text-normal);
-	margin: 1rem auto;
-	width: 70vmin;
-	box-sizing: border-box;
-}
-
-/* Το στυλ ειδικά για τις ερωτήσεις του χρήστη (δεξιά, σαν συννεφάκι) */
-.prompt-list li.user-prompt {
-	background-color: var(--background-box);
-	color: var(--text-subtitle);
-	border-radius: 15px 15px 0 15px;
-	padding: 0.8rem;
-	margin-left: auto;
-	margin-right: 0;
-	width: fit-content;
-	max-width: 70vmin;
-	filter: drop-shadow(2px 2px 4px var(--shadow-box));
-}
-
-/* Όμορφο και διακριτικό στυλ για το πλαίσιο της «Σκέψης» */
-.thought {
-	font-style: italic;
-	opacity: 0.65;
-	border-left: 3px solid var(--text-title);
-	padding-left: 0.6rem;
-	margin-bottom: 0.8rem;
-	font-size: 0.95em;
-	text-align: left;
-}
-
-a {
-	text-decoration: none;
-}
-
-* {
-	-webkit-tap-highlight-color: rgba(255, 255, 255, 0) !important;
-	-webkit-focus-ring-color: rgba(255, 255, 255, 0) !important;
-	outline: none !important;
-}
-
-/* ========================================================================= */
-/* ============= ΔΙΟΡΘΩΣΕΙΣ ΓΙΑ ΟΡΙΖΟΝΤΙΟ ΠΡΟΣΑΝΑΤΟΛΙΣΜΟ (LANDSCAPE) ============= */
-/* ========================================================================= */
-
-@media (orientation: landscape) {
-	.input-widget {
-		width: 100%;
-	}
-
-	.input-button {
-		width: 10%;
-	}
-
-	.input-text {
-		width: 90%;
-	}
-}
-
+@font-face{font-family:'Handjet';src:url('fonts/Handjet.ttf') format('truetype');font-weight:400 900;font-display:swap}
+@font-face{font-family:'Pixelify Sans';src:url('fonts/PixelifySans.ttf') format('truetype');font-weight:400 700;font-display:swap}
+:root,[data-theme="light"]{--bg:#FEF7FF;--card:#F7F2FA;--card2:#EFE9F5;--text:#1D1B20;--dim:#49454F;--outline:#CAC4D0;--purple:#6750A4;--purple-tonal:#EADDFF;--teal:#006A60;--pink:#984061;--amber:#7A5901;--blue:#0B57D0;--green:#146C2E;--orange:#9A4600;--red:#BA1A1A}
+@media(prefers-color-scheme:dark){:root{--bg:#141218;--card:#1D1B20;--card2:#211F26;--text:#E6E0E9;--dim:#CAC4D0;--outline:#49454F;--purple:#D0BCFF;--purple-tonal:#4F378B;--teal:#4FD8C4;--pink:#FFB0C8;--amber:#FFC24D;--blue:#A8C7FA;--green:#7ED492;--orange:#FFB77A;--red:#FFB4AB}}
+[data-theme="dark"]{--bg:#141218;--card:#1D1B20;--card2:#211F26;--text:#E6E0E9;--dim:#CAC4D0;--outline:#49454F;--purple:#D0BCFF;--purple-tonal:#4F378B;--teal:#4FD8C4;--pink:#FFB0C8;--amber:#FFC24D;--blue:#A8C7FA;--green:#7ED492;--orange:#FFB77A;--red:#FFB4AB}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--text);font-family:'Handjet',system-ui,sans-serif;font-size:20px;line-height:1.35;padding-bottom:96px}
+.zen-header{max-width:820px;margin:0 auto;padding:28px 20px 8px}
+.eyebrow{font-size:15px;letter-spacing:2px;color:var(--dim);font-weight:700}
+h1{font-family:'Pixelify Sans',monospace;font-size:56px;line-height:1;margin:4px 0;color:var(--purple)}
+.subtitle{color:var(--dim);margin:0;font-size:21px}
+main{max-width:820px;margin:0 auto;padding:12px 16px}
+.prompt-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:12px}
+.prompt-list>li{border:1px solid var(--outline);border-radius:16px;background:var(--card);padding:14px 16px;max-width:92%;overflow-wrap:anywhere}
+.prompt-list li.user-prompt{align-self:flex-end;background:var(--purple-tonal);color:var(--text);border-color:transparent;border-radius:16px 16px 4px 16px;width:fit-content}
+.prompt-list li.assistant-response{align-self:flex-start;border-left:6px solid var(--purple)}
+.thought{font-style:italic;color:var(--dim);border-left:3px solid var(--teal);padding-left:10px;margin-bottom:8px}
+a{color:var(--blue)}
+.input-widget{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;justify-content:center;padding:12px;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(14px);border-top:1px solid var(--outline)}
+.input-text{flex:1;max-width:680px;border:1px solid var(--outline);border-radius:999px;background:var(--card2);color:var(--text);font-family:'Handjet',sans-serif;font-size:21px;padding:12px 18px;outline:none}
+.input-text:focus{border-color:var(--purple);box-shadow:0 0 0 2px var(--purple-tonal)}
+.input-button{width:52px;height:52px;border-radius:50%;border:1px solid var(--outline);background:var(--card2);color:var(--purple);font-size:20px;cursor:pointer}
+.input-button.primary{background:var(--purple-tonal)}
+.input-button:disabled,.input-text:disabled{opacity:.55}
+@keyframes shimmer{0%{background-position:-200% 0}100%{background-position:200% 0}}
+.input-text.shimmering{background:linear-gradient(90deg,var(--card2) 25%,var(--purple-tonal) 50%,var(--card2) 75%);background-size:200% 100%;animation:shimmer 1.5s infinite linear;cursor:wait}
+@media(max-width:600px){h1{font-size:44px}.prompt-list>li{max-width:100%}body{font-size:19px}}
