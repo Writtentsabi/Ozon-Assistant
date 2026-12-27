@@ -1453,8 +1453,67 @@ function validateAgentAction(raw) {
 }
 
 
+// --- START-PAGE PROXY (weather/news) ---
+// API keys stay server-side in Render env vars (OPENWEATHER_API_KEY,
+// NEWSDATA_API_KEY); the app's start page calls these endpoints instead of
+// shipping keys inside the APK. Responses are cached briefly to protect
+// quota, and only allow-listed parameters are forwarded upstream.
+const proxyCache = new Map();
+const proxyLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false });
+
+async function proxyJson(cacheKey, ttlMs, upstreamUrl) {
+  const hit = proxyCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < ttlMs) return hit;
+  const upstream = await fetch(upstreamUrl, { signal: AbortSignal.timeout(10000) });
+  const body = await upstream.text();
+  const entry = { at: Date.now(), status: upstream.status, body };
+  if (upstream.ok) proxyCache.set(cacheKey, entry);
+  return entry;
+}
+
+app.get('/api/weather', proxyLimiter, async (req, res) => {
+  const key = process.env.OPENWEATHER_API_KEY;
+  if (!key) return res.status(503).json({ error: 'Weather proxy not configured.' });
+  const lat = Number(req.query.lat);
+  const lon = Number(req.query.lon);
+  const kind = req.query.kind === 'forecast' ? 'forecast' : 'weather';
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    return res.status(400).json({ error: 'Invalid coordinates.' });
+  }
+  try {
+    const url = `https://api.openweathermap.org/data/2.5/${kind}?lat=${lat.toFixed(3)}&lon=${lon.toFixed(3)}&units=metric&appid=${key}`;
+    const entry = await proxyJson(`weather:${kind}:${lat.toFixed(2)}:${lon.toFixed(2)}`, 10 * 60 * 1000, url);
+    return res.status(entry.status).type('application/json').send(entry.body);
+  } catch (error) {
+    console.error('Weather proxy error:', error.message);
+    return res.status(502).json({ error: 'Weather unavailable.' });
+  }
+});
+
+app.get('/api/news', proxyLimiter, async (req, res) => {
+  const key = process.env.NEWSDATA_API_KEY;
+  if (!key) return res.status(503).json({ error: 'News proxy not configured.' });
+  const params = new URLSearchParams({ apikey: key });
+  const country = String(req.query.country || '').toLowerCase();
+  const category = String(req.query.category || '').toLowerCase();
+  const page = String(req.query.page || '');
+  if (/^[a-z]{2}$/.test(country)) params.set('country', country);
+  if (['business', 'entertainment', 'health', 'science', 'sports', 'technology'].includes(category)) {
+    params.set('category', category);
+  }
+  if (/^[A-Za-z0-9_-]{1,200}$/.test(page)) params.set('page', page);
+  try {
+    const entry = await proxyJson(`news:${params.toString().replace(key, '')}`, 5 * 60 * 1000,
+      `https://newsdata.io/api/1/latest?${params.toString()}`);
+    return res.status(entry.status).type('application/json').send(entry.body);
+  } catch (error) {
+    console.error('News proxy error:', error.message);
+    return res.status(502).json({ error: 'News unavailable.' });
+  }
+});
+
 app.get('/api/features', (req, res) => {
-  res.json({ version: '2.7', features: OXYZEN_FEATURES, agentActions: AGENT_ACTIONS });
+  res.json({ version: '3.0', features: OXYZEN_FEATURES, agentActions: AGENT_ACTIONS });
 });
 
 app.post('/api/agent/step', async (req, res) => {
