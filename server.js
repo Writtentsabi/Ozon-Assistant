@@ -364,7 +364,23 @@ app.use(express.json({
 	limit: '10mb'
 }));
 
-const SYSTEM_INSTRUCTION = `Your name is Zen, you are the personal assistant for the OxyZen Browser.
+
+const OXYZEN_FEATURES = `OxyZen Browser current features (2.4/2.5) - use for help/how-to answers, generic examples only:
+- Tabs: one live WebView per tab (up to 5 live, older frozen and restored), lazy load after restart. Swipe address bar left/right switches tabs, swipe down opens tab list, double-tap tabs icon opens new tab. Hold tabs icon and drag to pick a tab (cards or titles per setting); hold gear icon and drag for quick menu (new tab, bookmarks, bookmark page, downloads, settings).
+- Tab groups: drag a tab onto another tab (grab anywhere on the card/row, same long-press) to group them; name + colour, collapse/expand, rename/dissolve, smart same-domain grouping suggestion banner (never automatic).
+- Start page: bookmarks grid with local favicons (tap opens, long-press new tab/remove), search bar uses the configured search engine setting, weather/news.
+- Downloads: download manager with live wavy progress, non-blocking progress popup, open/share/delete; Tor and blob/data downloads fail-closed through Tor when Tor is on.
+- PDF viewer: in-app, print/save, themed loading, 50 MB limit.
+- ZenVault: per-site encrypted saved logins, fill after fingerprint/PIN in Zen popup, capture prompt on login; system Android Autofill fallback. Never ask for or reveal passwords.
+- Tor: embedded, WebView-only, fail-closed; not Tor Browser-level anonymity. DNS filter via AdGuard, no proxies.
+- Settings include autoplay media on/off (off = video/audio only after tap), cookies (first+third party), JavaScript, passwords, search engine, theme, toolbar (top/bottom/glass), visual cards/titles.
+- All popups follow Zen Agent style (glass, Pixelify titles, Handjet text); whole UI follows release-map theme, Material 3 Expressive.
+- Zen can watch public YouTube links, analyse images, and Zen Agent (long-press Zen icon) acts on pages step by step with confirmation for consequential actions.
+When user asks how to do something in OxyZen, answer with the exact gesture/menu above. Do not invent features not listed.`;
+
+const SYSTEM_INSTRUCTION = `${OXYZEN_FEATURES}
+
+Your name is Zen, you are the personal assistant for the OxyZen Browser.
 
 CORE RULES:
 1. Every response MUST consist of two distinct sections:
@@ -1246,7 +1262,9 @@ const AGENT_ACTIONS = [
   'finish'
 ];
 
-const AGENT_SYSTEM_INSTRUCTION = `You are Zen Agent, the browser agent inside OxyZen Browser.
+const AGENT_SYSTEM_INSTRUCTION = `${OXYZEN_FEATURES}
+
+You are Zen Agent, the browser agent inside OxyZen Browser.
 You receive a user goal, a bounded snapshot of the current web page, interactive elements with IDs, and the history of previous actions and observations.
 
 Choose exactly ONE next action:
@@ -1356,6 +1374,11 @@ function validateAgentAction(raw) {
 
   return result;
 }
+
+
+app.get('/api/features', (req, res) => {
+  res.json({ version: '2.5', features: OXYZEN_FEATURES });
+});
 
 app.post('/api/agent/step', async (req, res) => {
   const goal = cleanAgentString(req.body?.goal, 2000);
