@@ -365,7 +365,7 @@ app.use(express.json({
 }));
 
 
-const OXYZEN_FEATURES = `OxyZen Browser current features (2.4-2.6) - use for help/how-to answers, generic examples only:
+const OXYZEN_FEATURES = `OxyZen Browser current features (2.4-2.7) - use for help/how-to answers, generic examples only:
 - Tabs: one live WebView per tab (up to 5 live, older frozen and restored), lazy load after restart. Swipe address bar left/right switches tabs, swipe down opens tab list, double-tap tabs icon opens new tab. Hold tabs icon and drag to pick a tab (cards or titles per setting); hold gear icon and drag for quick menu (new tab, bookmarks, bookmark page, downloads, settings).
 - Tab groups: drag a tab onto another tab (grab anywhere on the card/row, same long-press) to group them; name + colour, collapse/expand, rename/dissolve, smart same-domain grouping suggestion banner (never automatic).
 - Start page: bookmarks grid with local favicons (tap opens, long-press new tab/remove), search bar uses the configured search engine setting, weather/news.
@@ -376,6 +376,7 @@ const OXYZEN_FEATURES = `OxyZen Browser current features (2.4-2.6) - use for hel
 - Settings include autoplay media on/off (off = video/audio only after tap), cookies (first+third party), JavaScript, passwords, search engine, theme, toolbar (top/bottom/glass), visual cards/titles.
 - All popups follow Zen Agent style (glass, Pixelify titles, Handjet text); whole UI follows release-map theme, Material 3 Expressive.
 - Zen can watch public YouTube links, analyse images, and Zen Agent (long-press Zen icon) acts on pages step by step with confirmation for consequential actions.
+- Zen Agent in main chat (2.7): natural-language browser commands typed in the main Zen chat execute directly (groups/tabs/bookmarks/settings/Tor/PDF/page actions), progress and results appear as chat messages, no separate agent popup; destructive actions still confirm in a Zen popup. Long-press Zen icon popup remains available.
 - Zen Agent full browser control (2.6): Zen can do what the user can - open/close/switch tabs, create/move/dissolve/rename tab groups (e.g. group tabs by site in one action), add/remove/open bookmarks, open Downloads, change autoplay/cookies/JavaScript/search-engine/bar settings, toggle Tor/DNS, print/save the open PDF, navigate/search/forward/reload. Destructive or sensitive actions (closing a tab, removing a bookmark, dissolving a group, turning Tor/DNS/JavaScript/cookies off) always ask the user in a Zen confirmation popup first. Passwords are never asked for, seen or sent; ZenVault fill stays biometric-gated on device.
 When user asks how to do something in OxyZen, answer with the exact gesture/menu above. Do not invent features not listed.`;
 
@@ -407,6 +408,7 @@ Analyze the user's latest request in the context of the conversation history and
 - DEVELOPER_SETTINGS: Explicit command to toggle developer mode / Eruda console (true/false).
 - VPN: Explicit command to change VPN protection mode (off, default, family).
 - VISUAL: Explicit command to change the visual presentation of tabs and bookmarks (cards, titles).
+- AGENT: Explicit command for Zen to DO something in the browser: group/move/dissolve/rename tabs, open/close/switch/new tab, add/remove/open bookmark, open Downloads, change autoplay/cookies/JavaScript/search engine/bar, toggle Tor/DNS, print/save PDF, navigate/search/click/type/scroll/back/forward/reload on the page, or multi-step browser tasks (compare, find on site, fill form). NOT how-to questions about features (TEXT), not image generation.
 - TEXT: ANY general question, factual inquiry, conversation, search query, or topic lookup.`;
 
 const GOOGLE_TIMEOUT_MS = 10000;
@@ -612,6 +614,15 @@ app.post('/api/chat', async (req, res) => {
 				token: imgRes.usageMetadata?.totalTokenCount || 0
 			});
 
+		} else if (decision === "AGENT" && !(images && images.length)) {
+			return res.json({
+				text: "",
+				function: "AGENT",
+				data: JSON.stringify({ agentGoal: prompt }),
+				sessionId: currentSession,
+				title: normalizedSession.title,
+				token: 0
+			});
 		} else if (["NAVIGATE", "THEME", "TOOLBAR", "SEARCH_ENGINE", "BOOKMARK", "REMOVE_BOOKMARK", "SCALE", "JAVASCRIPT", "COOKIES", "PASSWORDS", "DEVELOPER_SETTINGS", "VPN", "VISUAL"].includes(decision)) {
 
 			let systemPrompt = "";
@@ -1032,7 +1043,7 @@ app.post('/api/chat', async (req, res) => {
 				},
 				messages: [{
 					role: 'system',
-					content: ROUTER_SYSTEM_INSTRUCTION + " You MUST reply with a JSON object containing a 'decision' key with one of these uppercase strings: IMAGE, NAVIGATE, THEME, TOOLBAR, SEARCH_ENGINE, BOOKMARK, REMOVE_BOOKMARK, SCALE, JAVASCRIPT, COOKIES, PASSWORDS, DEVELOPER_SETTINGS, VPN, VISUAL, TEXT."
+					content: ROUTER_SYSTEM_INSTRUCTION + " You MUST reply with a JSON object containing a 'decision' key with one of these uppercase strings: IMAGE, AGENT, NAVIGATE, THEME, TOOLBAR, SEARCH_ENGINE, BOOKMARK, REMOVE_BOOKMARK, SCALE, JAVASCRIPT, COOKIES, PASSWORDS, DEVELOPER_SETTINGS, VPN, VISUAL, TEXT."
 				},
 					{
 						role: 'user',
@@ -1051,6 +1062,9 @@ app.post('/api/chat', async (req, res) => {
 		decision = "TEXT";
 	}
 
+	if (decision === "AGENT") {
+		return res.json({ text: "", function: "AGENT", data: JSON.stringify({ agentGoal: prompt }), sessionId: currentSession, token: 0, fallbackUsed: true });
+	}
 	if (["NAVIGATE", "THEME", "TOOLBAR", "SEARCH_ENGINE", "BOOKMARK", "REMOVE_BOOKMARK", "SCALE", "JAVASCRIPT", "COOKIES", "PASSWORDS", "DEVELOPER_SETTINGS", "VPN", "VISUAL"].includes(decision)) {
 		let fieldsInstruction = "";
 		switch (decision) {
@@ -1440,7 +1454,7 @@ function validateAgentAction(raw) {
 
 
 app.get('/api/features', (req, res) => {
-  res.json({ version: '2.6', features: OXYZEN_FEATURES, agentActions: AGENT_ACTIONS });
+  res.json({ version: '2.7', features: OXYZEN_FEATURES, agentActions: AGENT_ACTIONS });
 });
 
 app.post('/api/agent/step', async (req, res) => {
