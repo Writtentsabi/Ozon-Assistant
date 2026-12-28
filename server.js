@@ -1831,6 +1831,9 @@ bot.on('message',
 async (ctx) => {
 const chatId = ctx.chat.id;
 const threadId = ctx.message?.message_thread_id || 1;
+// Command replies stay in the topic they were invoked from (any topic).
+const topicReplyOpts = ctx.chat.type !== 'private' && Number(threadId) > 1
+? { message_thread_id: Number(threadId) } : undefined;
 // Learn the Pre-Releases topic id from its creation service message or from
 // any message replying to it, so prerelease posts land in the right topic.
 const topicName = ctx.message?.forum_topic_created?.name
@@ -1884,7 +1887,9 @@ console.error('[updates] auto-sort failed:', sortErr.message);
 }
 }
 
-// /sortall [confirm]: sort EVERY old release announcement in the group,
+// /sort [confirm]: sort EVERY old release announcement in the group,
+// from any topic (/sortall and /sortreleases are aliases; with a reply
+// and no "confirm", /sort moves just that one message instead).
 // not just one replied message. The Bot API cannot list history or read
 // a message by id, but forwardMessage returns the forwarded Message, so
 // each id is probed by forwarding it to General and deleting the probe
@@ -1895,9 +1900,10 @@ console.error('[updates] auto-sort failed:', sortErr.message);
 // messages, and the original topic is not readable, so even an already
 // correct message is recreated in its topic); exact duplicates are
 // deleted instead of copied again.
-if (/^\/sortall(@\w+)?\b/.test(userPrompt)) {
+const sortCommand = userPrompt.match(/^\/(sortall|sort|sortreleases)(@\w+)?\b/);
+if (sortCommand && !(replyToMessage && sortCommand[1] !== 'sortall' && !/\bconfirm\b/.test(userPrompt))) {
 if (isPrivateChat || !TARGET_GROUP_ID || String(chatId) !== String(TARGET_GROUP_ID)) {
-await ctx.reply('Το /sortall τρέχει μόνο μέσα στο group.');
+await ctx.reply('Το /sort τρέχει μόνο μέσα στο group.', topicReplyOpts);
 return;
 }
 let isAdmin = false;
@@ -1906,14 +1912,14 @@ const member = await ctx.api.getChatMember(chatId, ctx.from.id);
 isAdmin = member.status === 'creator' || member.status === 'administrator';
 } catch {}
 if (!isAdmin) {
-await ctx.reply('Μόνο διαχειριστές μπορούν να τρέξουν το /sortall.');
+await ctx.reply('Μόνο διαχειριστές μπορούν να τρέξουν το /sort.', topicReplyOpts);
 return;
 }
 const confirm = /\bconfirm\b/.test(userPrompt);
 const lastId = ctx.message.message_id - 1;
 await ctx.reply(confirm
 ? `🧹 Ξεσκαρτάρω όλα τα παλιά release μηνύματα (ids 1–${lastId})…`
-: `🔎 Dry run: μετράω τα παλιά release μηνύματα (ids 1–${lastId}), χωρίς μετακινήσεις…`);
+: `🔎 Dry run: μετράω τα παλιά release μηνύματα (ids 1–${lastId}), χωρίς μετακινήσεις…`, topicReplyOpts);
 const counts = {};
 const seen = new Set();
 let moved = 0, duplicates = 0, failed = 0;
@@ -1952,22 +1958,22 @@ failed++;
 }
 } catch (sortErr) {
 failed++;
-console.warn('[updates] sortall id', id, sortErr.message);
+console.warn('[updates] sort id', id, sortErr.message);
 }
 await new Promise(r => setTimeout(r, 120));
 }
 const summary = Object.entries(counts).map(([k, v]) => `${k}: ${v}`).join(', ') || 'κανένα';
 await ctx.reply(confirm
 ? `✅ Έτοιμο. Βρέθηκαν (${summary}). Μεταφέρθηκαν ${moved}, διπλότυπα σβήστηκαν ${duplicates}, απέτυχαν ${failed}.`
-: `🔎 Βρέθηκαν: ${summary}. Για να μεταφερθούν όλα στα σωστά topics γράψε /sortall confirm`);
+: `🔎 Βρέθηκαν: ${summary}. Για να μεταφερθούν όλα στα σωστά topics γράψε /sort confirm`, topicReplyOpts);
 return;
 }
 
-// /sortreleases as a reply to any older misplaced release message:
+// /sort as a reply to any older misplaced release message:
 // same copy+delete move, for history the auto-sorter never saw.
 if (/^\/(sortreleases|sort)(@\w+)?\b/.test(userPrompt)) {
 if (!replyToMessage) {
-await ctx.reply('Κάνε reply στο μήνυμα release που είναι σε λάθος topic και γράψε /sortreleases.');
+await ctx.reply('Κάνε reply στο μήνυμα release που είναι σε λάθος topic και γράψε /sort, ή γράψε /sort χωρίς reply για όλα.', topicReplyOpts);
 return;
 }
 if (!isPrivateChat) {
@@ -1977,20 +1983,20 @@ const member = await ctx.api.getChatMember(chatId, ctx.from.id);
 isAdmin = member.status === 'creator' || member.status === 'administrator';
 } catch {}
 if (!isAdmin) {
-await ctx.reply('Μόνο διαχειριστές μπορούν να μεταφέρουν μηνύματα.');
+await ctx.reply('Μόνο διαχειριστές μπορούν να μεταφέρουν μηνύματα.', topicReplyOpts);
 return;
 }
 }
 const originalText = replyToMessage.text || replyToMessage.caption || '';
 const kind = classifyReleaseText(originalText);
 if (!kind) {
-await ctx.reply('Δεν αναγνώρισα τι είδους release είναι αυτό το μήνυμα, οπότε δεν το πείραξα.');
+await ctx.reply('Δεν αναγνώρισα τι είδους release είναι αυτό το μήνυμα, οπότε δεν το πείραξα.', topicReplyOpts);
 return;
 }
 const targetTopicId = topicIdForReleaseKind(kind, loadUpdateState());
 const currentTopicId = replyToMessage.message_thread_id || threadId || 1;
 if (!targetTopicId || Number(currentTopicId) === Number(targetTopicId)) {
-await ctx.reply('Είναι ήδη στο σωστό topic. ✅');
+await ctx.reply('Είναι ήδη στο σωστό topic. ✅', topicReplyOpts);
 return;
 }
 const copied = await ctx.api.copyMessage(chatId, chatId, replyToMessage.message_id, {
@@ -1998,9 +2004,9 @@ message_thread_id: targetTopicId
 });
 try {
 await ctx.api.deleteMessage(chatId, replyToMessage.message_id);
-await ctx.reply('✅ Μεταφέρθηκε στο σωστό topic.');
+await ctx.reply('✅ Μεταφέρθηκε στο σωστό topic.', topicReplyOpts);
 } catch (delErr) {
-await ctx.reply('✅ Αντιγράφηκε στο σωστό topic, αλλά δεν μπόρεσα να σβήσω το παλιό (δικαιώματα διαγραφής).');
+await ctx.reply('✅ Αντιγράφηκε στο σωστό topic, αλλά δεν μπόρεσα να σβήσω το παλιό (δικαιώματα διαγραφής).', topicReplyOpts);
 }
 return;
 }
