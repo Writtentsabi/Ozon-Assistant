@@ -1639,6 +1639,32 @@ ANNOUNCEMENTS: 11,
 UPDATES: 16,
 GENERAL: 1
 };
+// Telegram Bot API cannot list forum topics, so the Pre-Releases topic id
+// comes from TELEGRAM_PRERELEASES_TOPIC_ID when set, otherwise it is learned
+// from the first message seen inside that topic (see bot message handler)
+// and persisted in update_state.json.
+let discoveredPrereleaseTopicId = null;
+function normalizeTopicName(name) {
+return String(name || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
+}
+function getPrereleaseTopicId(state) {
+const fromEnv = Number(process.env.TELEGRAM_PRERELEASES_TOPIC_ID);
+if (Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
+if (discoveredPrereleaseTopicId) return discoveredPrereleaseTopicId;
+const fromState = Number(state?.prereleaseTopicId);
+return Number.isFinite(fromState) && fromState > 0 ? fromState : null;
+}
+function rememberPrereleaseTopicId(topicId) {
+const id = Number(topicId);
+if (!Number.isFinite(id) || id <= 0 || discoveredPrereleaseTopicId === id) return;
+discoveredPrereleaseTopicId = id;
+try {
+const state = loadUpdateState();
+state.prereleaseTopicId = id;
+saveUpdateState(state);
+} catch (e) { console.error('[updates] prerelease topic save failed', e.message); }
+console.log('[updates] Pre-Releases topic id learned:', id);
+}
 
 const chatHistories = new Map();
 const MAX_HISTORY_LENGTH = 10;
@@ -1738,6 +1764,13 @@ bot.on('message',
 async (ctx) => {
 const chatId = ctx.chat.id;
 const threadId = ctx.message?.message_thread_id || 1;
+// Learn the Pre-Releases topic id from its creation service message or from
+// any message replying to it, so prerelease posts land in the right topic.
+const topicName = ctx.message?.forum_topic_created?.name
+|| ctx.message?.reply_to_message?.forum_topic_created?.name;
+if (normalizeTopicName(topicName) === 'pre-releases') {
+rememberPrereleaseTopicId(ctx.message?.message_thread_id || ctx.message?.message_id);
+}
 const userPrompt = ctx.message?.text || ctx.message?.caption || "";
 const photo = ctx.message?.photo;
 const replyToMessage = ctx.message?.reply_to_message;
@@ -1924,7 +1957,7 @@ let messageText = "";
 let category = "UPDATES";
 
 if (event === 'release' && payload.action === 'published') {
-category = "ANNOUNCEMENTS";
+category = payload.release.prerelease ? "PRERELEASES" : "ANNOUNCEMENTS";
 messageText = `🚀 **New Release Published!**\n\n` +
 `• **Version:** ${payload.release.tag_name}\n` +
 `• **Name:** ${payload.release.name || 'N/A'}\n` +
@@ -1946,7 +1979,13 @@ messageText = `🔨 **New Commit(s) Pushed!**\n\n` +
 
 const targetGroup = process.env.TELEGRAM_TARGET_GROUP_ID;
 if (messageText && telegramToken && targetGroup) {
-const targetThreadId = TOPIC_MAP[category] || TOPIC_MAP.GENERAL;
+const targetThreadId = category === "PRERELEASES"
+? getPrereleaseTopicId(loadUpdateState())
+: (TOPIC_MAP[category] || TOPIC_MAP.GENERAL);
+if (!targetThreadId) {
+console.warn('[updates] Pre-Releases topic id unknown; prerelease webhook post held (set TELEGRAM_PRERELEASES_TOPIC_ID or post once in the Pre-Releases topic)');
+return res.status(200).send('Prerelease post held: Pre-Releases topic id unknown.');
+}
 const bot = new Bot(telegramToken);
 
 await bot.api.sendMessage(
@@ -2099,10 +2138,10 @@ try { return JSON.parse(fs.readFileSync(UPDATE_STATE_FILE, 'utf8')); } catch { r
 function saveUpdateState(state) {
 try { fs.writeFileSync(UPDATE_STATE_FILE, JSON.stringify(state)); } catch (e) { console.error('[updates] state save failed', e.message); }
 }
-async function notifyTelegramUpdate(text) {
-if (!telegramToken || !TARGET_GROUP_ID) return false;
+async function notifyTelegramUpdate(text, topicId = TOPIC_MAP.UPDATES) {
+if (!telegramToken || !TARGET_GROUP_ID || !topicId) return false;
 const bot = new Bot(telegramToken);
-await bot.api.sendMessage(TARGET_GROUP_ID, text, { message_thread_id: TOPIC_MAP.UPDATES });
+await bot.api.sendMessage(TARGET_GROUP_ID, text, { message_thread_id: topicId });
 return true;
 }
 function selectPlayReleaseNote(release) {
@@ -2231,8 +2270,20 @@ if (!res.ok) throw new Error('GitHub HTTP ' + res.status);
 const releases = await res.json();
 for (const release of releases.reverse()) {
 if (state.githubReleaseId && release.id > state.githubReleaseId) {
+if (release.prerelease) {
+const topicId = getPrereleaseTopicId(state);
+if (!topicId) {
+// Never drop a prerelease into Updates: hold it (state not advanced)
+// until the Pre-Releases topic id is known, then it posts there.
+console.warn('[updates] Pre-Releases topic id unknown; holding prerelease', release.tag_name, '(set TELEGRAM_PRERELEASES_TOPIC_ID or post once in the Pre-Releases topic)');
+return;
+}
+await notifyTelegramUpdate(`🧪 New OxyZen Browser pre-release: ${release.name || release.tag_name}\n${release.html_url}`, topicId);
+console.log('[updates] GitHub prerelease -> Pre-Releases topic', release.tag_name);
+} else {
 await notifyTelegramUpdate(`📦 New OxyZen Browser release: ${release.name || release.tag_name}\n${release.html_url}`);
 console.log('[updates] GitHub release', release.tag_name);
+}
 }
 if (!state.githubReleaseId || release.id > state.githubReleaseId) state.githubReleaseId = release.id;
 }
