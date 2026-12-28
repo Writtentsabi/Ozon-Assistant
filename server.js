@@ -1627,7 +1627,7 @@ details: error.message
 });
 
 app.get('/api/wakeup', (req, res) => res.status(200).json({
-status: "online", sortVersion: 3
+status: "online", sortVersion: 4
 }));
 
 // TELEGRAM BOT (grammY WEBHOOK SETUP)
@@ -1741,6 +1741,11 @@ for (const key of all.slice(0, all.length - 300)) delete state.postedReleases[ke
 }
 
 const chatHistories = new Map();
+// Bulk /sort runs, keyed by chat id, so /sort stop can cancel one.
+// The run itself executes in the background (the message handler returns
+// immediately), otherwise grammy's sequential update processing would
+// queue the stop command until the whole scan had already finished.
+const activeSortRuns = new Map();
 const MAX_HISTORY_LENGTH = 10;
 
 if (telegramToken) {
@@ -1914,6 +1919,31 @@ console.error('[updates] auto-sort failed:', sortErr.message);
 // messages, and the original topic is not readable, so even an already
 // correct message is recreated in its topic); exact duplicates are
 // deleted instead of copied again.
+// /sort stop: cancel a running bulk sort (dry run or confirm). Already
+// moved messages stay moved; the run reports partial counts when it stops.
+if (/^\/(sortall|sort|sortreleases)(@\w+)?\s+stop\b/i.test(userPrompt)) {
+if (isPrivateChat || !TARGET_GROUP_ID || String(chatId) !== String(TARGET_GROUP_ID)) {
+await ctx.reply('Το /sort τρέχει μόνο μέσα στο group.', topicReplyOpts);
+return;
+}
+let isAdmin = false;
+try {
+const member = await ctx.api.getChatMember(chatId, ctx.from.id);
+isAdmin = member.status === 'creator' || member.status === 'administrator';
+} catch {}
+if (!isAdmin) {
+await ctx.reply('Μόνο διαχειριστές μπορούν να σταματήσουν το /sort.', topicReplyOpts);
+return;
+}
+const running = activeSortRuns.get(String(chatId));
+if (!running) {
+await ctx.reply('Δεν τρέχει ξεσκαρτάρισμα αυτή τη στιγμή.', topicReplyOpts);
+return;
+}
+running.cancelled = true;
+await ctx.reply('⏹ Σταματάω το ξεσκαρτάρισμα…', topicReplyOpts);
+return;
+}
 const sortCommand = userPrompt.match(/^\/(sortall|sort|sortreleases)(@\w+)?\b/);
 if (sortCommand && !(replyToMessage && sortCommand[1] !== 'sortall' && !/\bconfirm\b/.test(userPrompt))) {
 if (isPrivateChat || !TARGET_GROUP_ID || String(chatId) !== String(TARGET_GROUP_ID)) {
@@ -1929,15 +1959,26 @@ if (!isAdmin) {
 await ctx.reply('Μόνο διαχειριστές μπορούν να τρέξουν το /sort.', topicReplyOpts);
 return;
 }
+if (activeSortRuns.has(String(chatId))) {
+await ctx.reply('Τρέχει ήδη ξεσκαρτάρισμα. Για να το σταματήσεις γράψε /sort stop', topicReplyOpts);
+return;
+}
 const confirm = /\bconfirm\b/.test(userPrompt);
 const lastId = ctx.message.message_id - 1;
+const sortRun = { cancelled: false, confirm, startedBy: ctx.from.id };
+activeSortRuns.set(String(chatId), sortRun);
 await ctx.reply(confirm
-? `🧹 Ξεσκαρτάρω όλα τα παλιά release μηνύματα (ids 1–${lastId}, sort v3)…`
-: `🔎 Dry run: μετράω τα παλιά release μηνύματα (ids 1–${lastId}, sort v3), χωρίς μετακινήσεις…`, topicReplyOpts);
+? `🧹 Ξεσκαρτάρω όλα τα παλιά release μηνύματα (ids 1–${lastId}, sort v4). Για διακοπή: /sort stop`
+: `🔎 Dry run: μετράω τα παλιά release μηνύματα (ids 1–${lastId}, sort v4), χωρίς μετακινήσεις. Για διακοπή: /sort stop`, topicReplyOpts);
+// Background: returning from the handler lets the next update (e.g.
+// /sort stop) be processed while the scan is still running.
+const runSort = async () => {
+try {
 const counts = {};
 const seen = new Set();
-let moved = 0, duplicates = 0, failed = 0, probeErrors = 0, firstProbeError = '', probesRead = 0;
+let moved = 0, duplicates = 0, failed = 0, probeErrors = 0, firstProbeError = '', probesRead = 0, stoppedAt = lastId;
 for (let id = 1; id <= lastId; id++) {
+if (sortRun.cancelled) { stoppedAt = id - 1; break; }
 let probe = null;
 // Probe into the UPDATES topic (16, known to exist), deleted
 // immediately below. General cannot be used: message_thread_id: 1 is
@@ -1953,7 +1994,12 @@ disable_notification: true
 } catch (probeErr) {
 const retryAfter = Number(probeErr?.parameters?.retry_after);
 if (attempt === 0 && Number.isFinite(retryAfter) && retryAfter > 0) {
-await new Promise(r => setTimeout(r, (retryAfter + 1) * 1000));
+// Interruptible wait, so /sort stop is not stuck behind a flood limit.
+const waitUntil = Date.now() + (retryAfter + 1) * 1000;
+while (!sortRun.cancelled && Date.now() < waitUntil) {
+await new Promise(r => setTimeout(r, Math.min(250, waitUntil - Date.now())));
+}
+if (sortRun.cancelled) break;
 continue;
 }
 // Deleted/service ids legitimately fail; count them so a total
@@ -1998,9 +2044,23 @@ await new Promise(r => setTimeout(r, 120));
 }
 const summary = Object.entries(counts).map(([k, v]) => `${k}: ${v}`).join(', ') || 'κανένα';
 const probeNote = ` (διαβάστηκαν ${probesRead}/${lastId} ids${probeErrors ? `, ${probeErrors} σφάλματα${firstProbeError ? `: ${firstProbeError}` : ''}` : ''})`;
+if (sortRun.cancelled) {
+await ctx.reply(confirm
+? `⏹ Σταμάτησε στο id ${stoppedAt}/${lastId}. Μέχρι εκεί: βρέθηκαν (${summary}), μεταφέρθηκαν ${moved}, διπλότυπα σβήστηκαν ${duplicates}, απέτυχαν ${failed}.${probeNote} Όσα μεταφέρθηκαν μένουν στα σωστά topics· για τα υπόλοιπα ξαναγράψε /sort confirm`
+: `⏹ Dry run σταμάτησε στο id ${stoppedAt}/${lastId}. Μέχρι εκεί βρέθηκαν: ${summary}.${probeNote}`, topicReplyOpts);
+} else {
 await ctx.reply(confirm
 ? `✅ Έτοιμο. Βρέθηκαν (${summary}). Μεταφέρθηκαν ${moved}, διπλότυπα σβήστηκαν ${duplicates}, απέτυχαν ${failed}.${probeNote}`
 : `🔎 Βρέθηκαν: ${summary}.${probeNote} Για να μεταφερθούν όλα στα σωστά topics γράψε /sort confirm`, topicReplyOpts);
+}
+} catch (runErr) {
+console.error('[updates] sort run failed:', runErr.message);
+try { await ctx.reply(`⚠️ Το ξεσκαρτάρισμα σταμάτησε από σφάλμα: ${runErr.message}`, topicReplyOpts); } catch {}
+} finally {
+if (activeSortRuns.get(String(chatId)) === sortRun) activeSortRuns.delete(String(chatId));
+}
+};
+runSort();
 return;
 }
 
