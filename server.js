@@ -1627,7 +1627,7 @@ details: error.message
 });
 
 app.get('/api/wakeup', (req, res) => res.status(200).json({
-status: "online"
+status: "online", sortVersion: 3
 }));
 
 // TELEGRAM BOT (grammY WEBHOOK SETUP)
@@ -1690,7 +1690,7 @@ return TOPIC_MAP[key];
 }
 function classifyReleaseText(text) {
 const t = String(text || '').toLowerCase();
-if (/pre[- ]?release/.test(t)) return 'prerelease';
+if (/pre[- ]?release/.test(t) || /oxyzen-releases\/releases\/tag\/build-/.test(t)) return 'prerelease';
 if (/\bbeta\b|open testing/.test(t)) return 'beta';
 if (/new commit|commits? pushed|compare changes/.test(t)) return 'commit';
 if (/\brelease\b|now live on google play|production/.test(t)) return 'release';
@@ -1923,20 +1923,22 @@ return;
 const confirm = /\bconfirm\b/.test(userPrompt);
 const lastId = ctx.message.message_id - 1;
 await ctx.reply(confirm
-? `🧹 Ξεσκαρτάρω όλα τα παλιά release μηνύματα (ids 1–${lastId})…`
-: `🔎 Dry run: μετράω τα παλιά release μηνύματα (ids 1–${lastId}), χωρίς μετακινήσεις…`, topicReplyOpts);
+? `🧹 Ξεσκαρτάρω όλα τα παλιά release μηνύματα (ids 1–${lastId}, sort v3)…`
+: `🔎 Dry run: μετράω τα παλιά release μηνύματα (ids 1–${lastId}, sort v3), χωρίς μετακινήσεις…`, topicReplyOpts);
 const counts = {};
 const seen = new Set();
-let moved = 0, duplicates = 0, failed = 0, probeErrors = 0, firstProbeError = '';
+let moved = 0, duplicates = 0, failed = 0, probeErrors = 0, firstProbeError = '', probesRead = 0;
 for (let id = 1; id <= lastId; id++) {
 let probe = null;
-// Do NOT pass message_thread_id: 1 for General — Telegram rejects it
-// ("message thread not found"), which made every probe fail and /sort
-// report 0. Omitting the thread forwards into General; the probe is
-// deleted immediately below.
+// Probe into the UPDATES topic (16, known to exist), deleted
+// immediately below. General cannot be used: message_thread_id: 1 is
+// rejected ("message thread not found") and omitting the thread also
+// fails when the General topic is hidden — both made every probe fail
+// and /sort report 0.
 for (let attempt = 0; attempt < 2 && !probe; attempt++) {
 try {
 probe = await ctx.api.forwardMessage(chatId, chatId, id, {
+message_thread_id: TOPIC_MAP.UPDATES,
 disable_notification: true
 });
 } catch (probeErr) {
@@ -1953,6 +1955,7 @@ if (!firstProbeError) firstProbeError = probeErr.message || String(probeErr);
 }
 await new Promise(r => setTimeout(r, 150));
 if (!probe) continue;
+probesRead++;
 const text = probe.text || probe.caption || '';
 try { await ctx.api.deleteMessage(chatId, probe.message_id); } catch {}
 if (!isReleaseAnnouncementText(text)) continue;
@@ -1985,8 +1988,7 @@ console.warn('[updates] sort id', id, sortErr.message);
 await new Promise(r => setTimeout(r, 120));
 }
 const summary = Object.entries(counts).map(([k, v]) => `${k}: ${v}`).join(', ') || 'κανένα';
-const probeNote = probeErrors
-? ` (${probeErrors} ids δεν διαβάστηκαν${firstProbeError ? `: ${firstProbeError}` : ''})` : '';
+const probeNote = ` (διαβάστηκαν ${probesRead}/${lastId} ids${probeErrors ? `, ${probeErrors} σφάλματα${firstProbeError ? `: ${firstProbeError}` : ''}` : ''})`;
 await ctx.reply(confirm
 ? `✅ Έτοιμο. Βρέθηκαν (${summary}). Μεταφέρθηκαν ${moved}, διπλότυπα σβήστηκαν ${duplicates}, απέτυχαν ${failed}.${probeNote}`
 : `🔎 Βρέθηκαν: ${summary}.${probeNote} Για να μεταφερθούν όλα στα σωστά topics γράψε /sort confirm`, topicReplyOpts);
