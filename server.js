@@ -1634,12 +1634,21 @@ status: "online", sortVersion: 3
 const telegramToken = process.env.TELEGRAM_BOT_TOKEN;
 const TARGET_GROUP_ID = process.env.TELEGRAM_TARGET_GROUP_ID;
 
+// Forum topic ids of the Oz0nBr0ws3r group, confirmed by the owner from
+// message links (https://t.me/Oz0nBr0ws3r/<topic_id>/<message_id>):
+// Releases 16, Betas 2, Announcements (commits) 11, Pre-Releases 301,
+// General Chat 1, Ideas 13, Bugs 9. UPDATES/GENERAL are kept as aliases
+// for the Releases/General Chat topics used by the routing code below.
 const TOPIC_MAP = {
-ANNOUNCEMENTS: 11,
-BETAS: 2,
-PRERELEASES: 301,
+RELEASES: 16,
 UPDATES: 16,
-GENERAL: 1
+BETAS: 2,
+ANNOUNCEMENTS: 11,
+PRERELEASES: 301,
+GENERAL_CHAT: 1,
+GENERAL: 1,
+IDEAS: 13,
+BUGS: 9
 };
 // Telegram Bot API cannot list forum topics. The Pre-Releases topic id is
 // 301 (from https://t.me/Oz0nBr0ws3r/301/310); TELEGRAM_PRERELEASES_TOPIC_ID
@@ -1803,7 +1812,7 @@ text: `Categorize channel update: "${postText}"`
 }]
 }],
 config: {
-systemInstruction: `Categorize the post into one key: "ANNOUNCEMENTS", "BETAS", "PRERELEASES", "UPDATES", or "GENERAL".
+systemInstruction: `Categorize the post into one key: "ANNOUNCEMENTS", "BETAS", "PRERELEASES", "UPDATES", "IDEAS", "BUGS", or "GENERAL".
 Return JSON format: { "topic": "ANNOUNCEMENTS" }`,
 responseMimeType: "application/json",
 temperature: 0.0
