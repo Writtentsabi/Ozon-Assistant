@@ -1637,13 +1637,13 @@ const TARGET_GROUP_ID = process.env.TELEGRAM_TARGET_GROUP_ID;
 const TOPIC_MAP = {
 ANNOUNCEMENTS: 11,
 BETAS: 2,
+PRERELEASES: 301,
 UPDATES: 16,
 GENERAL: 1
 };
-// Telegram Bot API cannot list forum topics, so the Pre-Releases topic id
-// comes from TELEGRAM_PRERELEASES_TOPIC_ID when set, otherwise it is learned
-// from the first message seen inside that topic (see bot message handler)
-// and persisted in update_state.json.
+// Telegram Bot API cannot list forum topics. The Pre-Releases topic id is
+// 301 (from https://t.me/Oz0nBr0ws3r/301/310); TELEGRAM_PRERELEASES_TOPIC_ID
+// can still override it, and a learned id is persisted in update_state.json.
 let discoveredPrereleaseTopicId = null;
 function normalizeTopicName(name) {
 return String(name || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
@@ -1653,7 +1653,8 @@ const fromEnv = Number(process.env.TELEGRAM_PRERELEASES_TOPIC_ID);
 if (Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
 if (discoveredPrereleaseTopicId) return discoveredPrereleaseTopicId;
 const fromState = Number(state?.prereleaseTopicId);
-return Number.isFinite(fromState) && fromState > 0 ? fromState : null;
+if (Number.isFinite(fromState) && fromState > 0) return fromState;
+return TOPIC_MAP.PRERELEASES;
 }
 function rememberPrereleaseTopicId(topicId) {
 const id = Number(topicId);
