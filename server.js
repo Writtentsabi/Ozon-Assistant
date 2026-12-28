@@ -1636,6 +1636,7 @@ const TARGET_GROUP_ID = process.env.TELEGRAM_TARGET_GROUP_ID;
 
 const TOPIC_MAP = {
 ANNOUNCEMENTS: 11,
+BETAS: 2,
 UPDATES: 16,
 GENERAL: 1
 };
@@ -2237,7 +2238,8 @@ const rollout = beta.status === 'inProgress' && Number.isFinite(Number(beta.user
 : '';
 const notes = beta.notes ? `\n\n${beta.notes}` : '';
 const posted = await notifyTelegramUpdate(
-`🧪 OxyZen Browser ${beta.version} beta is now live on Google Play (open testing)${rollout}!${notes}\n\nJoin the beta: https://play.google.com/apps/testing/oxy.ozon.browser\nGoogle Play: https://play.google.com/store/apps/details?id=oxy.ozon.browser`
+`🧪 OxyZen Browser ${beta.version} beta is now live on Google Play (open testing)${rollout}!${notes}\n\nJoin the beta: https://play.google.com/apps/testing/oxy.ozon.browser\nGoogle Play: https://play.google.com/store/apps/details?id=oxy.ozon.browser`,
+TOPIC_MAP.BETAS
 );
 if (!posted) {
 console.warn('[updates] Play beta update not posted: Telegram target is not configured');
