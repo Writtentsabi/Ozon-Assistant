@@ -2117,8 +2117,8 @@ state.playVersion = version;
 async function checkGitHubReleases(state) {
 const headers = { 'User-Agent': 'Ozon-Assistant', Accept: 'application/vnd.github+json' };
 if (process.env.GITHUB_TOKEN) headers.Authorization = 'Bearer ' + process.env.GITHUB_TOKEN;
-const res = await fetch('https://api.github.com/repos/Writtentsabi/OxyZen-Browser/releases?per_page=5', { headers });
-if (res.status === 404) { console.log('[updates] GitHub releases need GITHUB_TOKEN (private repo)'); return; }
+const res = await fetch('https://api.github.com/repos/Writtentsabi/OxyZen-Releases/releases?per_page=5', { headers });
+if (res.status === 404) { console.log('[updates] GitHub releases not found (public OxyZen-Releases)'); return; }
 if (!res.ok) throw new Error('GitHub HTTP ' + res.status);
 const releases = await res.json();
 for (const release of releases.reverse()) {
