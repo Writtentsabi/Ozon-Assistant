@@ -1702,7 +1702,12 @@ return null;
 // that merely mentions a beta/release is never touched.
 function isReleaseAnnouncementText(text) {
 const t = String(text || '').trim();
-return /^(🧪|📦|🚀|🔨)/.test(t) && classifyReleaseText(t) !== null;
+if (!t || classifyReleaseText(t) === null) return false;
+if (/^(🧪|📦|🚀|🔨)/.test(t)) return true;
+// Older announcements may not start with the emoji (Markdown bold or a
+// plain heading). Match only Zen's exact announcement phrases, never
+// ordinary conversation that merely mentions a beta/release.
+return /^(?:\*\*)?(?:new (?:oxyzen browser )?(?:pre[- ]?release|release|commit)|oxyzen browser [\d.]+ (?:beta )?is now live)/i.test(t);
 }
 // Dedupe + audit record of what Zen posted where, shared by the webhook and
 // the poller so the same release is never posted twice in two topics.
@@ -1922,15 +1927,32 @@ await ctx.reply(confirm
 : `🔎 Dry run: μετράω τα παλιά release μηνύματα (ids 1–${lastId}), χωρίς μετακινήσεις…`, topicReplyOpts);
 const counts = {};
 const seen = new Set();
-let moved = 0, duplicates = 0, failed = 0;
+let moved = 0, duplicates = 0, failed = 0, probeErrors = 0, firstProbeError = '';
 for (let id = 1; id <= lastId; id++) {
 let probe = null;
+// Do NOT pass message_thread_id: 1 for General — Telegram rejects it
+// ("message thread not found"), which made every probe fail and /sort
+// report 0. Omitting the thread forwards into General; the probe is
+// deleted immediately below.
+for (let attempt = 0; attempt < 2 && !probe; attempt++) {
 try {
 probe = await ctx.api.forwardMessage(chatId, chatId, id, {
-message_thread_id: TOPIC_MAP.GENERAL,
 disable_notification: true
 });
-} catch { continue; }
+} catch (probeErr) {
+const retryAfter = Number(probeErr?.parameters?.retry_after);
+if (attempt === 0 && Number.isFinite(retryAfter) && retryAfter > 0) {
+await new Promise(r => setTimeout(r, (retryAfter + 1) * 1000));
+continue;
+}
+// Deleted/service ids legitimately fail; count them so a total
+// probe failure is reported honestly instead of as "found none".
+probeErrors++;
+if (!firstProbeError) firstProbeError = probeErr.message || String(probeErr);
+}
+}
+await new Promise(r => setTimeout(r, 150));
+if (!probe) continue;
 const text = probe.text || probe.caption || '';
 try { await ctx.api.deleteMessage(chatId, probe.message_id); } catch {}
 if (!isReleaseAnnouncementText(text)) continue;
@@ -1963,9 +1985,11 @@ console.warn('[updates] sort id', id, sortErr.message);
 await new Promise(r => setTimeout(r, 120));
 }
 const summary = Object.entries(counts).map(([k, v]) => `${k}: ${v}`).join(', ') || 'κανένα';
+const probeNote = probeErrors
+? ` (${probeErrors} ids δεν διαβάστηκαν${firstProbeError ? `: ${firstProbeError}` : ''})` : '';
 await ctx.reply(confirm
-? `✅ Έτοιμο. Βρέθηκαν (${summary}). Μεταφέρθηκαν ${moved}, διπλότυπα σβήστηκαν ${duplicates}, απέτυχαν ${failed}.`
-: `🔎 Βρέθηκαν: ${summary}. Για να μεταφερθούν όλα στα σωστά topics γράψε /sort confirm`, topicReplyOpts);
+? `✅ Έτοιμο. Βρέθηκαν (${summary}). Μεταφέρθηκαν ${moved}, διπλότυπα σβήστηκαν ${duplicates}, απέτυχαν ${failed}.${probeNote}`
+: `🔎 Βρέθηκαν: ${summary}.${probeNote} Για να μεταφερθούν όλα στα σωστά topics γράψε /sort confirm`, topicReplyOpts);
 return;
 }
 
