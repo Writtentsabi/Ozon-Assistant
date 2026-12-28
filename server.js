@@ -2088,8 +2088,11 @@ console.log(
 }, 10 * 60 * 1000).unref();
 
 
-// OXYZEN UPDATE NOTIFIER: Play Store version + GitHub releases -> Telegram
+// OXYZEN UPDATE NOTIFIER: Play Store production + beta + GitHub releases -> Telegram
 const UPDATE_STATE_FILE = 'update_state.json';
+// Seed the beta that was already live when beta notifications were added, so a
+// restart/deploy does not repost it. The next higher beta versionCode posts.
+const PLAY_BETA_SEED = { version: '2.5.0', versionCode: 104 };
 function loadUpdateState() {
 try { return JSON.parse(fs.readFileSync(UPDATE_STATE_FILE, 'utf8')); } catch { return {}; }
 }
@@ -2097,9 +2100,114 @@ function saveUpdateState(state) {
 try { fs.writeFileSync(UPDATE_STATE_FILE, JSON.stringify(state)); } catch (e) { console.error('[updates] state save failed', e.message); }
 }
 async function notifyTelegramUpdate(text) {
-if (!telegramToken || !TARGET_GROUP_ID) return;
+if (!telegramToken || !TARGET_GROUP_ID) return false;
 const bot = new Bot(telegramToken);
 await bot.api.sendMessage(TARGET_GROUP_ID, text, { message_thread_id: TOPIC_MAP.UPDATES });
+return true;
+}
+function selectPlayReleaseNote(release) {
+const notes = Array.isArray(release?.releaseNotes) ? release.releaseNotes : [];
+const selected = notes.find(note => note.language && note.language.startsWith('en'))
+|| notes.find(note => note.language === 'el-GR' || note.language === 'el')
+|| notes[0];
+const text = String(selected?.text || '').trim();
+return text.length > 700 ? text.slice(0, 697).trimEnd() + '...' : text;
+}
+async function fetchPlayBetaFromApi() {
+if (!process.env.PLAY_STORE_KEY_JSON) return null;
+const packageName = process.env.PACKAGE_NAME || 'oxy.ozon.browser';
+const androidpublisher = getAndroidPublisherClient();
+const editRes = await androidpublisher.edits.insert({ packageName });
+const editId = editRes.data.id;
+try {
+const tracksRes = await androidpublisher.edits.tracks.get({
+packageName,
+editId,
+// Google Play's open-testing track is named "beta" in the Developer API.
+track: 'beta'
+});
+const releases = Array.isArray(tracksRes.data.releases) ? tracksRes.data.releases : [];
+let highestRelease = null;
+let highestVersionCode = -1;
+for (const release of releases) {
+// Draft/halted releases are not being served to beta testers.
+if (release.status !== 'completed' && release.status !== 'inProgress') continue;
+for (const codeValue of release.versionCodes || []) {
+const versionCode = Number(codeValue);
+if (versionCode > highestVersionCode) {
+highestVersionCode = versionCode;
+highestRelease = release;
+}
+}
+}
+if (!highestRelease || highestVersionCode < 0) return null;
+return {
+version: highestRelease.name || `code ${highestVersionCode}`,
+versionCode: highestVersionCode,
+status: highestRelease.status,
+userFraction: highestRelease.userFraction,
+notes: selectPlayReleaseNote(highestRelease),
+source: 'Play API'
+};
+} finally {
+try {
+await androidpublisher.edits.delete({ packageName, editId });
+} catch (e) {
+console.warn('[updates] Play beta temporary edit cleanup failed:', e.message);
+}
+}
+}
+async function fetchPlayBetaFromReleaseMap() {
+const res = await fetch('https://raw.githubusercontent.com/Writtentsabi/OxyZen-Releases/main/releases.json', {
+headers: { 'User-Agent': 'Ozon-Assistant', 'Cache-Control': 'no-cache' }
+});
+if (!res.ok) throw new Error('Release map HTTP ' + res.status);
+const map = await res.json();
+const beta = Array.isArray(map.lanes) ? map.lanes.find(lane => lane.key === 'beta') : null;
+const versionCode = Number(beta?.code);
+if (!beta?.version || !Number.isFinite(versionCode)) return null;
+// The map also records review/next steps; only announce a beta marked live.
+const statusText = `${beta.status_en || ''} ${beta.status_el || ''}`.toLowerCase();
+if (!statusText.includes('live')) return null;
+return {
+version: beta.version,
+versionCode,
+status: 'completed',
+notes: String(beta.notes_en || '').trim(),
+source: 'release map'
+};
+}
+async function fetchPlayBetaRelease() {
+try {
+const beta = await fetchPlayBetaFromApi();
+if (beta) return beta;
+} catch (e) {
+console.error('[updates] Play beta API check failed, falling back to release map:', e.message);
+}
+return fetchPlayBetaFromReleaseMap();
+}
+async function checkPlayBetaUpdate(state) {
+if (!Number.isFinite(Number(state.playBetaVersionCode))) {
+state.playBetaVersionCode = PLAY_BETA_SEED.versionCode;
+state.playBetaVersion = PLAY_BETA_SEED.version;
+}
+const beta = await fetchPlayBetaRelease();
+if (!beta || beta.versionCode <= Number(state.playBetaVersionCode)) return;
+const rollout = beta.status === 'inProgress' && Number.isFinite(Number(beta.userFraction))
+? ` (${Math.round(Number(beta.userFraction) * 100)}% of testers)`
+: '';
+const notes = beta.notes ? `\n\n${beta.notes}` : '';
+const posted = await notifyTelegramUpdate(
+`🧪 OxyZen Browser ${beta.version} beta is now live on Google Play (open testing)${rollout}!${notes}\n\nJoin the beta: https://play.google.com/apps/testing/oxy.ozon.browser\nGoogle Play: https://play.google.com/store/apps/details?id=oxy.ozon.browser`
+);
+if (!posted) {
+console.warn('[updates] Play beta update not posted: Telegram target is not configured');
+return;
+}
+console.log('[updates] Play beta version', state.playBetaVersion || state.playBetaVersionCode, '->', beta.version, `(${beta.source})`);
+state.playBetaVersionCode = beta.versionCode;
+state.playBetaVersion = beta.version;
+state.playBetaStatus = beta.status;
 }
 async function checkPlayStoreUpdate(state) {
 const res = await fetch('https://play.google.com/store/apps/details?id=oxy.ozon.browser&hl=en', { headers: { 'User-Agent': 'Mozilla/5.0' } });
@@ -2132,6 +2240,7 @@ if (!state.githubReleaseId || release.id > state.githubReleaseId) state.githubRe
 async function checkOxyZenUpdates() {
 const state = loadUpdateState();
 try { await checkPlayStoreUpdate(state); } catch (e) { console.error('[updates] Play check failed:', e.message); }
+try { await checkPlayBetaUpdate(state); } catch (e) { console.error('[updates] Play beta check failed:', e.message); }
 try { await checkGitHubReleases(state); } catch (e) { console.error('[updates] GitHub check failed:', e.message); }
 saveUpdateState(state);
 }
