@@ -1471,6 +1471,15 @@ async function proxyJson(cacheKey, ttlMs, upstreamUrl) {
   return entry;
 }
 
+// Public read-only proxy endpoints: the OxyZen start page runs from file://
+// (origin "null"), so without CORS headers the WebView blocks the fetch.
+app.use(['/api/weather', '/api/news', '/api/features'], (req, res, next) => {
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  return next();
+});
+
 app.get('/api/weather', proxyLimiter, async (req, res) => {
   const key = process.env.OPENWEATHER_API_KEY;
   if (!key) return res.status(503).json({ error: 'Weather proxy not configured.' });
