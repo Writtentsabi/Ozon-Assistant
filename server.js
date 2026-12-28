@@ -1668,6 +1668,64 @@ saveUpdateState(state);
 console.log('[updates] Pre-Releases topic id learned:', id);
 }
 
+// One routing table for every release-shaped message Zen posts, so the
+// webhook, the 30-minute poller, channel forwards and /release can never
+// disagree about the topic:
+//   prerelease -> Pre-Releases (301), beta -> Betas (2),
+//   commit/announcement -> Announcements (11),
+//   stable release / Play production -> Updates (16).
+const RELEASE_TOPIC_BY_KIND = {
+prerelease: 'PRERELEASES',
+beta: 'BETAS',
+commit: 'ANNOUNCEMENTS',
+announcement: 'ANNOUNCEMENTS',
+release: 'UPDATES',
+production: 'UPDATES'
+};
+function topicIdForReleaseKind(kind, state) {
+const key = RELEASE_TOPIC_BY_KIND[kind];
+if (!key) return TOPIC_MAP.GENERAL;
+if (key === 'PRERELEASES') return getPrereleaseTopicId(state);
+return TOPIC_MAP[key];
+}
+function classifyReleaseText(text) {
+const t = String(text || '').toLowerCase();
+if (/pre[- ]?release/.test(t)) return 'prerelease';
+if (/\bbeta\b|open testing/.test(t)) return 'beta';
+if (/new commit|commits? pushed|compare changes/.test(t)) return 'commit';
+if (/\brelease\b|now live on google play|production/.test(t)) return 'release';
+if (/announcement/.test(t)) return 'announcement';
+return null;
+}
+// Strong patterns only (the exact shapes Zen itself posts), used for
+// automatic sorting of messages seen in the group. Ordinary conversation
+// that merely mentions a beta/release is never touched.
+function isReleaseAnnouncementText(text) {
+const t = String(text || '').trim();
+return /^(🧪|📦|🚀|🔨)/.test(t) && classifyReleaseText(t) !== null;
+}
+// Dedupe + audit record of what Zen posted where, shared by the webhook and
+// the poller so the same release is never posted twice in two topics.
+function releasePostKey(kind, identity) {
+const id = String(identity || '').trim().toLowerCase();
+return id ? kind + ':' + id : null;
+}
+function wasReleasePosted(state, keys) {
+return (keys || []).some(key => key && state?.postedReleases?.[key]);
+}
+function recordReleasePost(state, keys, kind, topicId, messageId) {
+const valid = (keys || []).filter(Boolean);
+if (!valid.length) return;
+state.postedReleases = state.postedReleases || {};
+for (const key of valid) {
+state.postedReleases[key] = { kind, topicId, messageId: messageId || null, at: new Date().toISOString() };
+}
+const all = Object.keys(state.postedReleases);
+if (all.length > 300) {
+for (const key of all.slice(0, all.length - 300)) delete state.postedReleases[key];
+}
+}
+
 const chatHistories = new Map();
 const MAX_HISTORY_LENGTH = 10;
 
@@ -1726,6 +1784,10 @@ const postText = channelPost?.text || channelPost?.caption || "";
 if (!postText || !TARGET_GROUP_ID) return;
 
 try {
+// Release-shaped channel posts follow the same routing table as everything
+// else; the AI only categorises what the classifier does not recognise.
+let selectedTopicKey = RELEASE_TOPIC_BY_KIND[classifyReleaseText(postText)];
+if (!selectedTopicKey) {
 const topicAnalysis = await withTimeout(
 ai.models.generateContent({
 model: ROUTER_MODEL,
@@ -1736,7 +1798,7 @@ text: `Categorize channel update: "${postText}"`
 }]
 }],
 config: {
-systemInstruction: `Categorize the post into one key: "ANNOUNCEMENTS", "UPDATES", or "GENERAL".
+systemInstruction: `Categorize the post into one key: "ANNOUNCEMENTS", "BETAS", "PRERELEASES", "UPDATES", or "GENERAL".
 Return JSON format: { "topic": "ANNOUNCEMENTS" }`,
 responseMimeType: "application/json",
 temperature: 0.0
@@ -1746,8 +1808,11 @@ temperature: 0.0
 );
 
 const result = JSON.parse(topicAnalysis.text);
-const selectedTopicKey = result?.topic?.toUpperCase() || "ANNOUNCEMENTS";
-const targetThreadId = TOPIC_MAP[selectedTopicKey] || TOPIC_MAP.GENERAL;
+selectedTopicKey = result?.topic?.toUpperCase() || "ANNOUNCEMENTS";
+}
+const targetThreadId = selectedTopicKey === 'PRERELEASES'
+? getPrereleaseTopicId(loadUpdateState())
+: (TOPIC_MAP[selectedTopicKey] || TOPIC_MAP.GENERAL);
 
 await ctx.api.forwardMessage(
 TARGET_GROUP_ID,
@@ -1789,6 +1854,78 @@ const historyKey = isPrivateChat ? `user_${chatId}`: `group_${chatId}_topic_${th
 let conversationHistory = chatHistories.get(historyKey) || [];
 
 try {
+// Ξεσκαρτάρισμα: a release announcement sitting in the wrong topic is
+// copied to its correct topic and the misplaced original deleted.
+// Telegram cannot move messages, so copy+delete is the move. Only the
+// strong shapes Zen itself posts are auto-sorted, never conversation.
+if (TARGET_GROUP_ID && String(chatId) === String(TARGET_GROUP_ID)
+&& userPrompt && !userPrompt.startsWith('/')
+&& isReleaseAnnouncementText(userPrompt)) {
+const kind = classifyReleaseText(userPrompt);
+const targetTopicId = topicIdForReleaseKind(kind, loadUpdateState());
+if (targetTopicId && Number(threadId) !== Number(targetTopicId)) {
+try {
+const copied = await ctx.api.copyMessage(chatId, chatId, ctx.message.message_id, {
+message_thread_id: targetTopicId
+});
+try {
+await ctx.api.deleteMessage(chatId, ctx.message.message_id);
+console.log('[updates] auto-sorted', kind, 'message', ctx.message.message_id, 'topic', threadId, '->', targetTopicId);
+} catch (delErr) {
+// Never leave a duplicate behind: if the original cannot be
+// deleted, remove the copy and leave things as they were.
+try { await ctx.api.deleteMessage(chatId, copied.message_id); } catch {}
+console.warn('[updates] auto-sort delete failed, copy removed:', delErr.message);
+}
+return;
+} catch (sortErr) {
+console.error('[updates] auto-sort failed:', sortErr.message);
+}
+}
+}
+
+// /sortreleases as a reply to any older misplaced release message:
+// same copy+delete move, for history the auto-sorter never saw.
+if (/^\/(sortreleases|sort)(@\w+)?\b/.test(userPrompt)) {
+if (!replyToMessage) {
+await ctx.reply('Κάνε reply στο μήνυμα release που είναι σε λάθος topic και γράψε /sortreleases.');
+return;
+}
+if (!isPrivateChat) {
+let isAdmin = false;
+try {
+const member = await ctx.api.getChatMember(chatId, ctx.from.id);
+isAdmin = member.status === 'creator' || member.status === 'administrator';
+} catch {}
+if (!isAdmin) {
+await ctx.reply('Μόνο διαχειριστές μπορούν να μεταφέρουν μηνύματα.');
+return;
+}
+}
+const originalText = replyToMessage.text || replyToMessage.caption || '';
+const kind = classifyReleaseText(originalText);
+if (!kind) {
+await ctx.reply('Δεν αναγνώρισα τι είδους release είναι αυτό το μήνυμα, οπότε δεν το πείραξα.');
+return;
+}
+const targetTopicId = topicIdForReleaseKind(kind, loadUpdateState());
+const currentTopicId = replyToMessage.message_thread_id || threadId || 1;
+if (!targetTopicId || Number(currentTopicId) === Number(targetTopicId)) {
+await ctx.reply('Είναι ήδη στο σωστό topic. ✅');
+return;
+}
+const copied = await ctx.api.copyMessage(chatId, chatId, replyToMessage.message_id, {
+message_thread_id: targetTopicId
+});
+try {
+await ctx.api.deleteMessage(chatId, replyToMessage.message_id);
+await ctx.reply('✅ Μεταφέρθηκε στο σωστό topic.');
+} catch (delErr) {
+await ctx.reply('✅ Αντιγράφηκε στο σωστό topic, αλλά δεν μπόρεσα να σβήσω το παλιό (δικαιώματα διαγραφής).');
+}
+return;
+}
+
 if (userPrompt.startsWith('/pin')) {
 if (replyToMessage) {
 await ctx.api.pinChatMessage(chatId, replyToMessage.message_id);
@@ -1822,10 +1959,15 @@ const releaseMsg = `🚀 *Νέα Update for OxyZen Browser!*\n\n` +
 `📌 *Version:* ${releaseData.versionName}\n` +
 `📝 *Release Notes:*\n${releaseData.notes}`;
 
-const sentMsg = await ctx.reply(releaseMsg, {
-parse_mode: 'Markdown'
+const inTargetGroup = TARGET_GROUP_ID && String(chatId) === String(TARGET_GROUP_ID);
+const sentMsg = await ctx.api.sendMessage(chatId, releaseMsg, {
+parse_mode: 'Markdown',
+message_thread_id: inTargetGroup ? TOPIC_MAP.UPDATES : threadId
 });
 await ctx.api.pinChatMessage(chatId, sentMsg.message_id);
+if (inTargetGroup && Number(threadId) !== TOPIC_MAP.UPDATES) {
+await ctx.reply('🚀 Το έβαλα στο Updates topic.');
+}
 } catch (relErr) {
 console.error("Release fetch error:", relErr);
 await ctx.reply("⚠️ Failure getting release notes from Play Store API.");
@@ -1959,7 +2101,7 @@ let messageText = "";
 let category = "UPDATES";
 
 if (event === 'release' && payload.action === 'published') {
-category = payload.release.prerelease ? "PRERELEASES" : "ANNOUNCEMENTS";
+category = payload.release.prerelease ? "PRERELEASES" : "UPDATES";
 messageText = `🚀 **New Release Published!**\n\n` +
 `• **Version:** ${payload.release.tag_name}\n` +
 `• **Name:** ${payload.release.name || 'N/A'}\n` +
@@ -1983,6 +2125,18 @@ messageText = `🔨 **New Commit(s) Pushed!**\n\n` +
 
 const targetGroup = process.env.TELEGRAM_TARGET_GROUP_ID;
 if (messageText && telegramToken && targetGroup) {
+// Same dedupe record as the poller: whichever of webhook/poller sees a
+// release first posts it (in its correct topic); the other skips it.
+const state = loadUpdateState();
+const kind = category === 'PRERELEASES' ? 'prerelease'
+: category === 'ANNOUNCEMENTS' ? 'commit' : 'release';
+const dedupeKeys = event === 'release'
+? [releasePostKey(kind, payload.release.id), releasePostKey(kind, payload.release.tag_name)]
+: [releasePostKey(kind, payload.after)];
+if (wasReleasePosted(state, dedupeKeys)) {
+console.log('[updates] webhook duplicate skipped:', dedupeKeys.filter(Boolean).join(', '));
+return res.status(200).send('Duplicate release post skipped.');
+}
 const targetThreadId = category === "PRERELEASES"
 ? getPrereleaseTopicId(loadUpdateState())
 : (TOPIC_MAP[category] || TOPIC_MAP.GENERAL);
@@ -1992,7 +2146,7 @@ return res.status(200).send('Prerelease post held: Pre-Releases topic id unknown
 }
 const bot = new Bot(telegramToken);
 
-await bot.api.sendMessage(
+const sent = await bot.api.sendMessage(
 targetGroup,
 messageText,
 {
@@ -2003,6 +2157,9 @@ is_disabled: true
 }
 }
 );
+recordReleasePost(state, dedupeKeys, kind, targetThreadId, sent.message_id);
+saveUpdateState(state);
+console.log('[updates] webhook', kind, '-> topic', targetThreadId);
 }
 
 return res.status(200).send('Webhook processed successfully.');
@@ -2143,10 +2300,9 @@ function saveUpdateState(state) {
 try { fs.writeFileSync(UPDATE_STATE_FILE, JSON.stringify(state)); } catch (e) { console.error('[updates] state save failed', e.message); }
 }
 async function notifyTelegramUpdate(text, topicId = TOPIC_MAP.UPDATES) {
-if (!telegramToken || !TARGET_GROUP_ID || !topicId) return false;
+if (!telegramToken || !TARGET_GROUP_ID || !topicId) return null;
 const bot = new Bot(telegramToken);
-await bot.api.sendMessage(TARGET_GROUP_ID, text, { message_thread_id: topicId });
-return true;
+return bot.api.sendMessage(TARGET_GROUP_ID, text, { message_thread_id: topicId });
 }
 function selectPlayReleaseNote(release) {
 const notes = Array.isArray(release?.releaseNotes) ? release.releaseNotes : [];
@@ -2236,6 +2392,11 @@ state.playBetaVersion = PLAY_BETA_SEED.version;
 }
 const beta = await fetchPlayBetaRelease();
 if (!beta || beta.versionCode <= Number(state.playBetaVersionCode)) return;
+if (wasReleasePosted(state, [releasePostKey('beta', beta.versionCode)])) {
+state.playBetaVersionCode = beta.versionCode;
+state.playBetaVersion = beta.version;
+return;
+}
 const rollout = beta.status === 'inProgress' && Number.isFinite(Number(beta.userFraction))
 ? ` (${Math.round(Number(beta.userFraction) * 100)}% of testers)`
 : '';
@@ -2248,6 +2409,7 @@ if (!posted) {
 console.warn('[updates] Play beta update not posted: Telegram target is not configured');
 return;
 }
+recordReleasePost(state, [releasePostKey('beta', beta.versionCode)], 'beta', TOPIC_MAP.BETAS, posted.message_id);
 console.log('[updates] Play beta version', state.playBetaVersion || state.playBetaVersionCode, '->', beta.version, `(${beta.source})`);
 state.playBetaVersionCode = beta.versionCode;
 state.playBetaVersion = beta.version;
@@ -2260,8 +2422,13 @@ const html = await res.text();
 const match = html.match(/\[\[\["([0-9]+\.[0-9]+\.[0-9]+)"\]\]/);
 if (!match) throw new Error('Play version not found');
 const version = match[1];
-if (state.playVersion && state.playVersion !== version) {
-await notifyTelegramUpdate(`🚀 OxyZen Browser ${version} is now live on Google Play!\nhttps://play.google.com/store/apps/details?id=oxy.ozon.browser`);
+if (state.playVersion && state.playVersion !== version
+&& !wasReleasePosted(state, [releasePostKey('production', version)])) {
+const posted = await notifyTelegramUpdate(
+`🚀 OxyZen Browser ${version} is now live on Google Play!\nhttps://play.google.com/store/apps/details?id=oxy.ozon.browser`,
+topicIdForReleaseKind('production', state)
+);
+if (posted) recordReleasePost(state, [releasePostKey('production', version)], 'production', TOPIC_MAP.UPDATES, posted.message_id);
 console.log('[updates] Play version', state.playVersion, '->', version);
 }
 state.playVersion = version;
@@ -2275,19 +2442,25 @@ if (!res.ok) throw new Error('GitHub HTTP ' + res.status);
 const releases = await res.json();
 for (const release of releases.reverse()) {
 if (state.githubReleaseId && release.id > state.githubReleaseId) {
-if (release.prerelease) {
-const topicId = getPrereleaseTopicId(state);
+const kind = release.prerelease ? 'prerelease' : 'release';
+const topicId = topicIdForReleaseKind(kind, state);
 if (!topicId) {
 // Never drop a prerelease into Updates: hold it (state not advanced)
 // until the Pre-Releases topic id is known, then it posts there.
 console.warn('[updates] Pre-Releases topic id unknown; holding prerelease', release.tag_name, '(set TELEGRAM_PRERELEASES_TOPIC_ID or post once in the Pre-Releases topic)');
 return;
 }
-await notifyTelegramUpdate(`🧪 New OxyZen Browser pre-release: ${release.name || release.tag_name}\n${release.html_url}`, topicId);
-console.log('[updates] GitHub prerelease -> Pre-Releases topic', release.tag_name);
+const dedupeKeys = [releasePostKey(kind, release.id), releasePostKey(kind, release.tag_name)];
+if (wasReleasePosted(state, dedupeKeys)) {
+console.log('[updates] GitHub release already posted (webhook), skipping duplicate:', release.tag_name);
 } else {
-await notifyTelegramUpdate(`📦 New OxyZen Browser release: ${release.name || release.tag_name}\n${release.html_url}`);
-console.log('[updates] GitHub release', release.tag_name);
+const label = kind === 'prerelease' ? 'pre-release' : 'release';
+const posted = await notifyTelegramUpdate(
+`${kind === 'prerelease' ? '🧪' : '📦'} New OxyZen Browser ${label}: ${release.name || release.tag_name}\n${release.html_url}`,
+topicId
+);
+if (posted) recordReleasePost(state, dedupeKeys, kind, topicId, posted.message_id);
+console.log('[updates] GitHub', kind, '-> topic', topicId, release.tag_name);
 }
 }
 if (!state.githubReleaseId || release.id > state.githubReleaseId) state.githubReleaseId = release.id;
