@@ -1967,7 +1967,9 @@ messageText = `🚀 **New Release Published!**\n\n` +
 `${payload.release.body || ''}\n\n` +
 `🔗 [View Release](${payload.release.html_url})`;
 } else if (event === 'push') {
-category = "UPDATES";
+// Commits go to the Announcements topic (11, from
+// https://t.me/Oz0nBr0ws3r/11/318).
+category = "ANNOUNCEMENTS";
 const commits = payload.commits || [];
 if (commits.length === 0) return res.status(200).send('No commits found.');
 
