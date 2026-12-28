@@ -1884,6 +1884,85 @@ console.error('[updates] auto-sort failed:', sortErr.message);
 }
 }
 
+// /sortall [confirm]: sort EVERY old release announcement in the group,
+// not just one replied message. The Bot API cannot list history or read
+// a message by id, but forwardMessage returns the forwarded Message, so
+// each id is probed by forwarding it to General and deleting the probe
+// immediately. Only the strong shapes Zen itself posts are touched;
+// ordinary conversation is left alone. Without "confirm" it is a dry
+// run that only counts. With "confirm" each announcement is copied to
+// its correct topic and the original deleted (Telegram cannot move
+// messages, and the original topic is not readable, so even an already
+// correct message is recreated in its topic); exact duplicates are
+// deleted instead of copied again.
+if (/^\/sortall(@\w+)?\b/.test(userPrompt)) {
+if (isPrivateChat || !TARGET_GROUP_ID || String(chatId) !== String(TARGET_GROUP_ID)) {
+await ctx.reply('Το /sortall τρέχει μόνο μέσα στο group.');
+return;
+}
+let isAdmin = false;
+try {
+const member = await ctx.api.getChatMember(chatId, ctx.from.id);
+isAdmin = member.status === 'creator' || member.status === 'administrator';
+} catch {}
+if (!isAdmin) {
+await ctx.reply('Μόνο διαχειριστές μπορούν να τρέξουν το /sortall.');
+return;
+}
+const confirm = /\bconfirm\b/.test(userPrompt);
+const lastId = ctx.message.message_id - 1;
+await ctx.reply(confirm
+? `🧹 Ξεσκαρτάρω όλα τα παλιά release μηνύματα (ids 1–${lastId})…`
+: `🔎 Dry run: μετράω τα παλιά release μηνύματα (ids 1–${lastId}), χωρίς μετακινήσεις…`);
+const counts = {};
+const seen = new Set();
+let moved = 0, duplicates = 0, failed = 0;
+for (let id = 1; id <= lastId; id++) {
+let probe = null;
+try {
+probe = await ctx.api.forwardMessage(chatId, chatId, id, {
+message_thread_id: TOPIC_MAP.GENERAL,
+disable_notification: true
+});
+} catch { continue; }
+const text = probe.text || probe.caption || '';
+try { await ctx.api.deleteMessage(chatId, probe.message_id); } catch {}
+if (!isReleaseAnnouncementText(text)) continue;
+const kind = classifyReleaseText(text);
+counts[kind] = (counts[kind] || 0) + 1;
+if (!confirm) continue;
+const fingerprint = text.replace(/\s+/g, ' ').trim().toLowerCase();
+try {
+if (seen.has(fingerprint)) {
+await ctx.api.deleteMessage(chatId, id);
+duplicates++;
+continue;
+}
+seen.add(fingerprint);
+const targetTopicId = topicIdForReleaseKind(kind, loadUpdateState());
+const copied = await ctx.api.copyMessage(chatId, chatId, id, {
+message_thread_id: targetTopicId
+});
+try {
+await ctx.api.deleteMessage(chatId, id);
+moved++;
+} catch (delErr) {
+try { await ctx.api.deleteMessage(chatId, copied.message_id); } catch {}
+failed++;
+}
+} catch (sortErr) {
+failed++;
+console.warn('[updates] sortall id', id, sortErr.message);
+}
+await new Promise(r => setTimeout(r, 120));
+}
+const summary = Object.entries(counts).map(([k, v]) => `${k}: ${v}`).join(', ') || 'κανένα';
+await ctx.reply(confirm
+? `✅ Έτοιμο. Βρέθηκαν (${summary}). Μεταφέρθηκαν ${moved}, διπλότυπα σβήστηκαν ${duplicates}, απέτυχαν ${failed}.`
+: `🔎 Βρέθηκαν: ${summary}. Για να μεταφερθούν όλα στα σωστά topics γράψε /sortall confirm`);
+return;
+}
+
 // /sortreleases as a reply to any older misplaced release message:
 // same copy+delete move, for history the auto-sorter never saw.
 if (/^\/(sortreleases|sort)(@\w+)?\b/.test(userPrompt)) {
