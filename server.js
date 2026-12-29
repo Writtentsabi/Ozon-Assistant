@@ -821,7 +821,13 @@ const CONNECTORS = {
               `https://api.openweathermap.org/geo/1.0/direct?q=${encodeURIComponent(place)}&limit=5&appid=${key}`,
               `weather:geo:${place.toLowerCase()}`, 24 * 60 * 60 * 1000);
             const list = Array.isArray(geo) ? geo : [];
-            found = list.find(g => g.local_names?.[lang] === place || g.name === place) || list[0] || null;
+            // A Greek-script place name means the Greek place, not a
+            // same-name city abroad (Μεσσήνη GR, not Messina IT, whose
+            // Greek local name also matches). Without a GR candidate,
+            // fall back to Nominatim below.
+            const greekScript = /[\u0370-\u03ff]/.test(place);
+            const pool = greekScript ? list.filter(g => g.country === 'GR') : list;
+            found = pool.find(g => g.local_names?.[lang] === place || g.name === place) || pool[0] || null;
             if (found) {
               placeName = [found.local_names?.[lang] || found.name, found.state, found.country]
                 .filter(Boolean).join(', ');
