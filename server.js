@@ -794,6 +794,10 @@ app.post('/api/connectors/call', connectorLimiter, async (req, res) => {
     return res.json(result);
   } catch (error) {
     console.error('Connector call error:', id, action, error.message);
+    const dedicated = CONNECTORS[id]?.dedicatedEndpoint;
+    if (dedicated) {
+      return res.status(400).json({ error: `Use the dedicated endpoint ${dedicated}`, connector: id, action, dedicatedEndpoint: dedicated });
+    }
     return res.status(502).json({ error: 'Connector unavailable.', connector: id, action });
   }
 });
