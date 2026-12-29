@@ -377,6 +377,7 @@ const OXYZEN_FEATURES = `OxyZen Browser current features (2.4-2.7) - use for hel
 - All popups follow Zen Agent style (glass, Pixelify titles, Handjet text); whole UI follows release-map theme, Material 3 Expressive.
 - Zen can watch public YouTube links, analyse images, and Zen Agent (long-press Zen icon) acts on pages step by step with confirmation for consequential actions.
 - Zen Agent in main chat (2.7): natural-language browser commands typed in the main Zen chat execute directly (groups/tabs/bookmarks/settings/Tor/PDF/page actions), progress and results appear as chat messages, no separate agent popup; destructive actions still confirm in a Zen popup. Long-press Zen icon popup remains available.
+- Reader mode (3.3): gear menu (all bars, tap or hold-drag) opens a clean article view extracted locally on the device, with adjustable text size, offline saving of articles on the device (saved list in the reader screen), and an optional Zen summary button that sends the article text to the Zen server only when tapped. With Tor on, reader images are not fetched directly and the summary still goes direct like Zen chat.
 - Zen Agent full browser control (2.6): Zen can do what the user can - open/close/switch tabs, create/move/dissolve/rename tab groups (e.g. group tabs by site in one action), add/remove/open bookmarks, open Downloads, change autoplay/cookies/JavaScript/search-engine/bar settings, toggle Tor/DNS, print/save the open PDF, navigate/search/forward/reload. Destructive or sensitive actions (closing a tab, removing a bookmark, dissolving a group, turning Tor/DNS/JavaScript/cookies off) always ask the user in a Zen confirmation popup first. Passwords are never asked for, seen or sent; ZenVault fill stays biometric-gated on device.
 When user asks how to do something in OxyZen, answer with the exact gesture/menu above. Do not invent features not listed.`;
 
@@ -1523,6 +1524,37 @@ app.get('/api/news', proxyLimiter, async (req, res) => {
 
 app.get('/api/features', (req, res) => {
   res.json({ version: '3.0', features: OXYZEN_FEATURES, agentActions: AGENT_ACTIONS });
+});
+
+// Reader-mode Zen summary (3.3): the app sends the locally extracted
+// article text only when the user taps the summary button. Text is
+// capped, the language is allow-listed, and a tighter rate limit
+// protects quota. Nothing is stored.
+const summarizeLimiter = rateLimit({ windowMs: 60 * 1000, max: 10, standardHeaders: true, legacyHeaders: false });
+
+app.post('/api/summarize', summarizeLimiter, async (req, res) => {
+  const title = String(req.body?.title || '').slice(0, 300);
+  const text = String(req.body?.text || '').slice(0, 24000);
+  const lang = /^[a-z]{2}$/.test(String(req.body?.lang || ''))
+    ? String(req.body.lang) : 'en';
+  if (text.trim().length < 200) {
+    return res.status(400).json({ error: 'Article text too short.' });
+  }
+  try {
+    const response = await withTimeout(ai.models.generateContent({
+      model: CHAT_MODEL,
+      contents: `Summarize this article in the language with ISO code "${lang}", in 5-8 short lines of plain text (no markdown, no headings, no bullet list). Keep the key facts, names and numbers. Title: ${title}\n\n${text}`,
+      config: { temperature: 0.3 }
+    }), 60000);
+    const summary = String(response.text || '').trim();
+    if (!summary) {
+      return res.status(502).json({ error: 'Empty summary.' });
+    }
+    return res.json({ summary: summary.slice(0, 4000) });
+  } catch (error) {
+    console.error('Summarize error:', error.message);
+    return res.status(502).json({ error: 'Summary unavailable.' });
+  }
 });
 
 app.post('/api/agent/step', async (req, res) => {
