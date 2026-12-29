@@ -809,14 +809,37 @@ const CONNECTORS = {
       let lat = Number(p.lat);
       let lon = Number(p.lon);
       let placeName = '';
+      const key = process.env.OPENWEATHER_API_KEY;
       if (place) {
-        const results = await nominatimSearch(place);
-        if (!results.length) {
-          return { source: '', data: { available: false, reason: 'place_not_found', place } };
+        // OpenWeatherMap's own geocoder first: Nominatim can rank an
+        // archaeological site or a same-name village above the town
+        // the user means (e.g. Μεσσήνη). Fall back to Nominatim.
+        let found = null;
+        if (key) {
+          try {
+            const geo = await connectorFetchJson(
+              `https://api.openweathermap.org/geo/1.0/direct?q=${encodeURIComponent(place)}&limit=5&appid=${key}`,
+              `weather:geo:${place.toLowerCase()}`, 24 * 60 * 60 * 1000);
+            const list = Array.isArray(geo) ? geo : [];
+            found = list.find(g => g.local_names?.[lang] === place || g.name === place) || list[0] || null;
+            if (found) {
+              placeName = [found.local_names?.[lang] || found.name, found.state, found.country]
+                .filter(Boolean).join(', ');
+            }
+          } catch (_) { found = null; }
         }
-        lat = results[0].lat;
-        lon = results[0].lon;
-        placeName = results[0].displayName;
+        if (found) {
+          lat = Number(found.lat);
+          lon = Number(found.lon);
+        } else {
+          const results = await nominatimSearch(place);
+          if (!results.length) {
+            return { source: '', data: { available: false, reason: 'place_not_found', place } };
+          }
+          lat = results[0].lat;
+          lon = results[0].lon;
+          placeName = results[0].displayName;
+        }
       } else if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
         if (context?.deviceLocation) {
           lat = context.deviceLocation.lat;
@@ -826,7 +849,6 @@ const CONNECTORS = {
             note: 'No place was named and no device location was sent with the request.' } };
         }
       }
-      const key = process.env.OPENWEATHER_API_KEY;
       if (!key) {
         return { source: '', data: { available: false, reason: 'weather_not_configured' } };
       }
