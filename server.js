@@ -15,6 +15,7 @@ import {
 	GoogleGenAI,
 	Type
 } from "@google/genai";
+import { zenProGate, registerZenProRoutes } from './zen-pro.js';
 import {
 	Bot,
 	webhookCallback
@@ -113,6 +114,8 @@ function getAndroidPublisherClient() {
 		auth
 	});
 }
+
+registerZenProRoutes(app, getAndroidPublisherClient);
 
 async function fetchLatestReleaseNotes() {
 	const packageName = process.env.PACKAGE_NAME || 'oxy.ozon.browser';
@@ -959,7 +962,7 @@ app.get('/api/connectors', connectorLimiter, (req, res) => {
   res.json({ version: '3.4.1', connectors: connectorCatalogue() });
 });
 
-app.post('/api/connectors/call', connectorLimiter, async (req, res) => {
+app.post('/api/connectors/call', connectorLimiter, zenProGate('connector'), async (req, res) => {
   const id = connectorClean(req.body?.connector, 40);
   const action = connectorClean(req.body?.action, 40);
   try {
@@ -1049,7 +1052,7 @@ async function handleConnectorChat(prompt, deviceLocation) {
   return { text: answerRes.text, connector: result.connector, action: result.action };
 }
 
-app.post('/api/chat', async (req, res) => {
+app.post('/api/chat', zenProGate(null, (req) => /youtube\.com|youtu\.be/i.test(String(req.body?.prompt || '')) ? 'youtube' : 'message'), async (req, res) => {
 	const {
 		prompt,
 		images,
@@ -2145,7 +2148,7 @@ app.get('/api/features', (req, res) => {
 // protects quota. Nothing is stored.
 const summarizeLimiter = rateLimit({ windowMs: 60 * 1000, max: 10, standardHeaders: true, legacyHeaders: false });
 
-app.post('/api/summarize', summarizeLimiter, async (req, res) => {
+app.post('/api/summarize', summarizeLimiter, zenProGate('summary'), async (req, res) => {
   const title = String(req.body?.title || '').slice(0, 300);
   const text = String(req.body?.text || '').slice(0, 24000);
   const lang = /^[a-z]{2}$/.test(String(req.body?.lang || ''))
@@ -2170,7 +2173,7 @@ app.post('/api/summarize', summarizeLimiter, async (req, res) => {
   }
 });
 
-app.post('/api/agent/step', async (req, res) => {
+app.post('/api/agent/step', zenProGate(null, (req) => Number(req.body?.step) <= 1 ? 'agent' : null), async (req, res) => {
   const goal = cleanAgentString(req.body?.goal, 2000);
   const step = Math.max(1, Math.min(20, Number(req.body?.step) || 1));
   const maxSteps = Math.max(step, Math.min(20, Number(req.body?.maxSteps) || 20));
