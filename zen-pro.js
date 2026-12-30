@@ -14,6 +14,24 @@ export const PRO_LIMITS = { message: 2000, agent: 300, summary: 500, connector: 
 const PRODUCT_ID = process.env.ZEN_PRO_PRODUCT_ID || 'zen_pro';
 const PACKAGE = process.env.PACKAGE_NAME || 'oxy.ozon.browser';
 
+// Owner bypass: unlimited Zen for the owner only. No secret in
+// app or repo. The owner sets ONE of these on Render himself:
+//  ZEN_OWNER_CODE_SHA256 = sha256 hex of a long random owner code
+//    (the code is typed once in Settings > Zen Pro on his phone)
+//  ZEN_OWNER_INSTALL_HASHES = comma-separated sha256(installId)
+//    hashes shown in Settings > Zen Pro on his phone
+function timingEq(a,b){return a.length===b.length&&crypto.timingSafeEqual(Buffer.from(a),Buffer.from(b));}
+export function isOwner(req){
+  try{
+    const codeHash=(process.env.ZEN_OWNER_CODE_SHA256||'').trim().toLowerCase();
+    const code=String(req.get?.('x-zen-owner-code')||req.body?.ownerCode||'');
+    if(codeHash&&code&&timingEq(sha(code),codeHash))return true;
+    const allow=(process.env.ZEN_OWNER_INSTALL_HASHES||'').split(',').map(v=>v.trim().toLowerCase()).filter(Boolean);
+    const install=String(req.get?.('x-zen-install')||req.body?.installId||'');
+    if(allow.length&&install&&allow.includes(sha(install)))return true;
+  }catch(_){}
+  return false;
+}
 export function zenProEnabled() {
   return process.env.ZEN_PRO_ENABLED === 'true'
     && Boolean(process.env.ZEN_PRO_SECRET);
@@ -103,6 +121,7 @@ export async function verifyPurchase(getPublisher, purchaseToken, installId) {
 // exhausted quota returns 402 with a friendly, machine-readable body.
 export function zenProGate(kind, kindFromBody) {
   return (req, res, next) => {
+    if (isOwner(req)) { res.set('X-Zen-Owner','1'); return next(); }
     if (!zenProEnabled()) return next();
     try {
       const actualKind = kindFromBody ? kindFromBody(req) : kind;
@@ -141,12 +160,18 @@ export function zenProGate(kind, kindFromBody) {
 export function registerZenProRoutes(app, getPublisher) {
   app.get('/api/entitlement/status', (req, res) => {
     const entitlement = readEntitlement(req.get('x-zen-entitlement'));
+    const owner = isOwner(req);
     res.json({
-      enabled: zenProEnabled(), pro: Boolean(entitlement),
+      enabled: zenProEnabled(), pro: Boolean(entitlement)||owner,
+      owner, unlimited: owner,
       freeLimits: FREE_LIMITS, proLimits: PRO_LIMITS, productId: PRODUCT_ID,
     });
   });
 
+  app.post('/api/entitlement/owner', (req,res)=>{
+    const owner=isOwner(req);
+    res.json({owner, unlimited:owner, pro:owner});
+  });
   app.post('/api/entitlement/verify', async (req, res) => {
     if (!zenProEnabled() || !process.env.PLAY_STORE_KEY_JSON) {
       return res.json({ enabled: false, pro: false, reason: 'not_configured' });
