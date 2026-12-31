@@ -42,7 +42,9 @@ function runGate(gate, req) {
   });
 }
 function readStore() {
-  return JSON.parse(fs.readFileSync(process.env.ZEN_PRO_STORE_FILE, 'utf8'));
+  // zen-store.js envelope: {__zenStore:{...}, data:{...}}
+  const parsed = JSON.parse(fs.readFileSync(process.env.ZEN_PRO_STORE_FILE, 'utf8'));
+  return parsed.data || parsed;
 }
 const month = () => {
   const d = new Date();
@@ -236,4 +238,51 @@ test('entitlement routes read JSON body (Z1 handler level)', async () => {
     body: { message: { data: Buffer.from(JSON.stringify({})).toString('base64') } },
   }));
   assert.equal(res.statusCode, 204);
+});
+
+test('store export/import routes are owner-only', async () => {
+  const handlers = {};
+  const fakeApp = {
+    get: (route, ...fns) => { handlers[`GET ${route}`] = fns; },
+    post: (route, ...fns) => { handlers[`POST ${route}`] = fns; },
+  };
+  zp.registerZenProRoutes(fakeApp, () => { throw new Error('no publisher'); });
+  const run = async (key, req) => {
+    const res = fakeRes();
+    for (const fn of handlers[key]) {
+      let advanced = false;
+      await fn(req, res, () => { advanced = true; });
+      if (!advanced) break;
+    }
+    return res;
+  };
+  // No owner code: export and import both refuse.
+  let res = await run('GET /api/entitlement/store-export', fakeReq({}));
+  assert.equal(res.statusCode, 403);
+  res = await run('POST /api/entitlement/store-import',
+    fakeReq({ body: { format: 'zen-store-export', docs: {} } }));
+  assert.equal(res.statusCode, 403);
+  // Owner: export carries the zen_pro document + backend status.
+  res = await run('GET /api/entitlement/store-export',
+    fakeReq({ headers: { 'x-zen-owner-code': 'owner-code-123456' } }));
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.format, 'zen-store-export');
+  assert.ok(res.body.docs.zen_pro);
+  assert.equal(res.body.status.backend, 'file'); // no DATABASE_URL in tests
+  assert.equal(res.body.status.durable, false);
+  // Owner import of that snapshot round-trips; garbage is 400.
+  const snapshot = res.body;
+  res = await run('POST /api/entitlement/store-import', fakeReq({
+    headers: { 'x-zen-owner-code': 'owner-code-123456' }, body: snapshot,
+  }));
+  assert.equal(res.statusCode, 200);
+  assert.ok(res.body.imported.includes('zen_pro'));
+  res = await run('POST /api/entitlement/store-import', fakeReq({
+    headers: { 'x-zen-owner-code': 'owner-code-123456' }, body: { nope: true },
+  }));
+  assert.equal(res.statusCode, 400);
+  // Status route reports the store backend (owner can verify
+  // DATABASE_URL took effect without seeing any secret).
+  res = await run('GET /api/entitlement/status', fakeReq({}));
+  assert.deepEqual(res.body.store, { backend: 'file', durable: false });
 });

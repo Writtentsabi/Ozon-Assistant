@@ -20,6 +20,7 @@ import {
   refundQuota, swapQuotaKind, KNOWN_SEARCH_ENGINES, validateSearchTemplate,
   isSafeHttpUrl, escapeHtml
 } from './zen-pro.js';
+import { defineDoc, initPersistentStore, flushStore } from './zen-store.js';
 import {
 	Bot,
 	webhookCallback
@@ -69,41 +70,38 @@ const requestInstallHash = (req) => {
   return install ? sha256Hex(install) : '';
 };
 
-const loadHistoryFromFile = () => {
-  for (const file of [historyFile, `${historyFile}.bak`]) {
-    try {
-      if (fs.existsSync(file)) {
-        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-      }
-    } catch (e) {
-      console.error("Error loading history file, trying backup:", e.message);
-    }
-  }
-  return {};
-};
+// Chat history lives in the shared persistent store
+// (zen-store.js): Postgres when DATABASE_URL is configured,
+// otherwise the atomic chat_history.json file as before. The
+// in-memory copy is authoritative, so requests no longer
+// re-read/re-parse the whole file.
+const historyDoc = defineDoc('chat_history', {
+	file: historyFile,
+	defaultValue: () => ({}),
+	sanitize: (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {}),
+	pgDebounceMs: 2000, // coalesce bursts; file mirror is sync
+});
+const loadHistoryFromFile = () => historyDoc.get();
 
 const saveHistoryToFile = (historyObj) => {
-  try {
-    // Prune: TTL + session cap (oldest first) so the file the
-    // server loads/stringifies per request stays bounded.
-    const now = Date.now();
-    const entries = Object.entries(historyObj)
-      .filter(([id, entry]) => isValidSessionId(id)
-        && !(entry && entry.updatedAt && now - entry.updatedAt > HISTORY_TTL_MS))
-      .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
-      .slice(0, HISTORY_MAX_SESSIONS);
-    const pruned = Object.fromEntries(entries);
-    for (const id of Object.keys(historyObj)) {
-      if (!(id in pruned)) delete historyObj[id];
-    }
-    const tmp = `${historyFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(pruned, null, 2), 'utf8');
-    fs.renameSync(tmp, historyFile);
-    try { fs.copyFileSync(historyFile, `${historyFile}.bak`); } catch (_) { }
-  } catch (e) {
-    console.error("Error saving history file:", e.message);
-  }
+	try {
+		// Prune: TTL + session cap (oldest first) so the stored
+		// document stays bounded.
+		const now = Date.now();
+		const entries = Object.entries(historyObj)
+			.filter(([id, entry]) => isValidSessionId(id)
+				&& !(entry && entry.updatedAt && now - entry.updatedAt > HISTORY_TTL_MS))
+			.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+			.slice(0, HISTORY_MAX_SESSIONS);
+		const pruned = Object.fromEntries(entries);
+		for (const id of Object.keys(historyObj)) {
+			if (!(id in pruned)) delete historyObj[id];
+		}
+		if (historyObj !== historyDoc.get()) historyDoc.replace(historyObj);
+		else historyDoc.save();
+	} catch (e) {
+		console.error("Error saving history:", e.message);
+	}
 };
 
 const normalizeSessionEntry = (entry) => {
@@ -1704,8 +1702,8 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 			}]
 		});
 
-		// Keep only the most recent messages so chat_history.json
-		// (loaded and stringified in full on every request) stays bounded.
+		// Keep only the most recent messages so the stored chat
+		// history document stays bounded.
 		if (currentEntry.messages.length > MAX_HISTORY_MESSAGES) {
 			currentEntry.messages = currentEntry.messages.slice(-MAX_HISTORY_MESSAGES);
 		}
@@ -2626,6 +2624,29 @@ for (const key of all.slice(0, all.length - 300)) delete state.postedReleases[ke
 }
 
 const chatHistories = new Map();
+// Telegram conversation history in the shared persistent store,
+// so a redeploy no longer wipes Zen's memory of every chat.
+// Hydrated after initPersistentStore() at boot (and lazily on
+// first use as a belt-and-braces); saved on every exchange.
+const telegramDoc = defineDoc('telegram_chats', {
+	file: path.join(process.cwd(), 'telegram_chats.json'),
+	defaultValue: () => ({}),
+	sanitize: (v) => Object.fromEntries(
+		Object.entries(v && typeof v === 'object' && !Array.isArray(v) ? v : {})
+			.filter(([, msgs]) => Array.isArray(msgs))),
+	pgDebounceMs: 2000,
+});
+let telegramHydrated = false;
+const hydrateTelegramChats = () => {
+	if (telegramHydrated) return;
+	telegramHydrated = true;
+	for (const [key, msgs] of Object.entries(telegramDoc.get())) {
+		chatHistories.set(key, msgs.slice(-10));
+	}
+};
+const saveTelegramChats = () => {
+	telegramDoc.replace(Object.fromEntries(chatHistories));
+};
 // Bulk /sort runs, keyed by chat id, so /sort stop can cancel one.
 // The run itself executes in the background (the message handler returns
 // immediately), otherwise grammy's sequential update processing would
@@ -2758,6 +2779,7 @@ const isMentioned = userPrompt.includes(`@${botUsername}`);
 const isDirectlyAddressed = isPrivateChat || isReplyToBot || isMentioned;
 
 const historyKey = isPrivateChat ? `user_${chatId}`: `group_${chatId}_topic_${threadId}`;
+hydrateTelegramChats();
 let conversationHistory = chatHistories.get(historyKey) || [];
 
 try {
@@ -3139,6 +3161,7 @@ if (oldestKey !== undefined) chatHistories.delete(oldestKey);
 }
 chatHistories.delete(historyKey);
 chatHistories.set(historyKey, conversationHistory);
+try { saveTelegramChats(); } catch (e) { console.error('[store] telegram save:', e.message); }
 await ctx.reply(cleanResponse);
 
 } catch (error) {
@@ -3363,15 +3386,24 @@ console.log(
 
 
 // OXYZEN UPDATE NOTIFIER: Play Store production + beta + GitHub releases -> Telegram
-const UPDATE_STATE_FILE = 'update_state.json';
+const UPDATE_STATE_FILE = path.join(process.cwd(), 'update_state.json');
+const updateStateDoc = defineDoc('update_state', {
+	file: UPDATE_STATE_FILE,
+	defaultValue: () => ({}),
+	sanitize: (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {}),
+	pgDebounceMs: 500,
+});
 // Seed the beta that was already live when beta notifications were added, so a
 // restart/deploy does not repost it. The next higher beta versionCode posts.
 const PLAY_BETA_SEED = { version: '2.5.0', versionCode: 104 };
 function loadUpdateState() {
-try { return JSON.parse(fs.readFileSync(UPDATE_STATE_FILE, 'utf8')); } catch { return {}; }
+return updateStateDoc.get();
 }
 function saveUpdateState(state) {
-try { fs.writeFileSync(UPDATE_STATE_FILE, JSON.stringify(state)); } catch (e) { console.error('[updates] state save failed', e.message); }
+try {
+if (state !== updateStateDoc.get()) updateStateDoc.replace(state);
+else updateStateDoc.save();
+} catch (e) { console.error('[updates] state save failed', e.message); }
 }
 async function notifyTelegramUpdate(text, topicId = TOPIC_MAP.UPDATES) {
 if (!telegramToken || !TARGET_GROUP_ID || !topicId) return null;
@@ -3558,4 +3590,22 @@ app.use((err, req, res, next) => {
 	res.status(500).json({ error: 'Internal server error.' });
 });
 
+// Persistent store first (Postgres if DATABASE_URL + pg are
+// present, file store otherwise; never blocks boot on failure),
+// then hydrate Telegram history and start listening. On
+// SIGTERM (Render deploy/restart) flush queued Postgres writes
+// before exiting so the last quota/revocation/chat writes land.
+await initPersistentStore();
+hydrateTelegramChats();
+for (const signal of ['SIGTERM', 'SIGINT']) {
+	process.on(signal, async () => {
+		try {
+			await Promise.race([
+				flushStore(),
+				new Promise((r) => setTimeout(r, 5000)),
+			]);
+		} catch (_) { }
+		process.exit(0);
+	});
+}
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));

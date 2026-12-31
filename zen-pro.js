@@ -9,8 +9,8 @@
 // the install it was verified for; purchase tokens are only
 // stored hashed.
 import crypto from 'crypto';
-import fs from 'fs';
 import path from 'path';
+import { defineDoc, storeStatus, exportSnapshot, importSnapshot } from './zen-store.js';
 
 export const FREE_LIMITS = { message: 30, agent: 5, summary: 10, connector: 50, youtube: 3 };
 export const PRO_LIMITS = { message: 2000, agent: 300, summary: 500, connector: 3000, youtube: 100 };
@@ -112,22 +112,18 @@ export function zenProEnabled() {
 }
 
 // ----------------------------------------------------------------
-// Store: single-process in-memory copy is authoritative (Render
-// free tier runs one instance); every mutation is persisted with
-// an atomic tmp+rename write plus a .bak of the last good state,
-// so a crash/corrupt file no longer silently resets revocations.
-// Pruned on save: old usage months, long-expired entitlements,
-// ancient revocations. Note: the file still lives on ephemeral
-// Render disk - a redeploy loses it; entitlements re-verify from
-// Play on next app launch, revocations are the residual risk
-// until a real database exists.
+// Store: entitlement/quota/revocation state lives in the shared
+// persistent store (zen-store.js): Postgres when DATABASE_URL +
+// the pg package are present, otherwise an atomic JSON file with
+// .bak + checksum + corruption quarantine. In-memory copy is
+// authoritative for the sync gates (Render free = one instance);
+// every mutation is written through. Pruned on save: old usage
+// months, long-expired entitlements, ancient revocations.
 const storeFile = process.env.ZEN_PRO_STORE_FILE
   || path.join(process.cwd(), 'zen_pro_store.json');
-let storeCache = null;
 function emptyStore() { return { usage: {}, revoked: {}, entitlements: {} }; }
-function parseStoreFile(file) {
-  const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (!parsed || typeof parsed !== 'object') throw new Error('bad store');
+function normalizeStore(parsed) {
+  if (!parsed || typeof parsed !== 'object') return emptyStore();
   return {
     usage: parsed.usage && typeof parsed.usage === 'object' ? parsed.usage : {},
     revoked: parsed.revoked && typeof parsed.revoked === 'object' ? parsed.revoked : {},
@@ -135,19 +131,11 @@ function parseStoreFile(file) {
       ? parsed.entitlements : {},
   };
 }
-function loadStore() {
-  if (storeCache) return storeCache;
-  for (const file of [storeFile, `${storeFile}.bak`]) {
-    try {
-      if (fs.existsSync(file)) { storeCache = parseStoreFile(file); return storeCache; }
-    } catch (e) {
-      console.error('Zen Pro store unreadable, trying backup:', file, e.message);
-      try { fs.renameSync(file, `${file}.corrupt-${Date.now()}`); } catch (_) { }
-    }
-  }
-  storeCache = emptyStore();
-  return storeCache;
-}
+const zenProDoc = defineDoc('zen_pro', {
+  file: storeFile, defaultValue: emptyStore, sanitize: normalizeStore,
+  pgDebounceMs: 0, // revocations/quota: write through immediately
+});
+function loadStore() { return zenProDoc.get(); }
 export function pruneStore(store, now = Date.now()) {
   const month = monthKey(new Date(now));
   for (const k of Object.keys(store.usage)) {
@@ -165,15 +153,14 @@ export function pruneStore(store, now = Date.now()) {
 }
 function saveStore(store) {
   pruneStore(store);
-  try {
-    const tmp = `${storeFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(store), 'utf8');
-    fs.renameSync(tmp, storeFile);
-    try { fs.copyFileSync(storeFile, `${storeFile}.bak`); } catch (_) { }
-  } catch (e) { console.error('Zen Pro store save:', e.message); }
+  if (store !== zenProDoc.get()) zenProDoc.replace(store);
+  else zenProDoc.save();
 }
 // Test hook: drop the in-memory copy so the next load re-reads disk.
-export function _resetStoreCacheForTests() { storeCache = null; ownerCodeCache.clear(); ownerCodeFailCache.clear(); }
+export function _resetStoreCacheForTests() {
+  zenProDoc.reload();
+  ownerCodeCache.clear(); ownerCodeFailCache.clear();
+}
 
 // ----------------------------------------------------------------
 // Entitlement tokens (HMAC, bound to install).
@@ -495,6 +482,7 @@ export function registerZenProRoutes(app, getPublisher) {
       enabled: zenProEnabled(), pro: Boolean(entitlement) || owner,
       owner, unlimited: owner,
       freeLimits: FREE_LIMITS, proLimits: PRO_LIMITS, productId: PRODUCT_ID,
+      store: { backend: storeStatus().backend, durable: storeStatus().durable },
     });
   });
 
@@ -503,6 +491,32 @@ export function registerZenProRoutes(app, getPublisher) {
     const owner = isOwner(req);
     await noteOwnerResult(req, owner);
     res.json({ owner, unlimited: owner, pro: owner });
+  });
+  // Backup/restore of the whole persistent store (entitlements,
+  // quota, chat history, notifier state). Owner-only: the export
+  // contains chat contents and hashed entitlement data, so it is
+  // never served to anyone else and failures feed the same
+  // oracle guard as the owner-code check.
+  const storeLimiter = simpleRateLimit({ windowMs: 60 * 1000, max: 5 });
+  app.get('/api/entitlement/store-export', storeLimiter, async (req, res) => {
+    if (!ownerOracleGuard(req, res)) return;
+    const owner = isOwner(req);
+    await noteOwnerResult(req, owner);
+    if (!owner) return res.status(403).json({ error: 'Owner only.' });
+    res.set('Content-Disposition', 'attachment; filename="zen-store-export.json"');
+    return res.json({ ...exportSnapshot(), status: storeStatus() });
+  });
+  app.post('/api/entitlement/store-import', storeLimiter, async (req, res) => {
+    if (!ownerOracleGuard(req, res)) return;
+    const owner = isOwner(req);
+    await noteOwnerResult(req, owner);
+    if (!owner) return res.status(403).json({ error: 'Owner only.' });
+    try {
+      const imported = importSnapshot(req.body);
+      return res.json({ imported, store: storeStatus() });
+    } catch (e) {
+      return res.status(400).json({ error: `Import rejected: ${e.message}` });
+    }
   });
   app.post('/api/entitlement/verify', verifyLimiter, async (req, res) => {
     if (!zenProEnabled() || !process.env.PLAY_STORE_KEY_JSON) {
