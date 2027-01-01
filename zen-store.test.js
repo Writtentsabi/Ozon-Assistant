@@ -121,7 +121,7 @@ test('postgres: first enablement migrates file data up; redeploy reads it back',
   // sslmode/channel_binding stripped, TLS required for remote host.
   assert.ok(!FakePool.lastOpts.connectionString.includes('sslmode'));
   assert.ok(!FakePool.lastOpts.connectionString.includes('channel_binding'));
-  assert.deepEqual(FakePool.lastOpts.ssl, { rejectUnauthorized: false });
+  assert.deepEqual(FakePool.lastOpts.ssl, { rejectUnauthorized: true }); // M7 verified TLS by default
 
   // Simulate redeploy: fresh registry, empty ephemeral disk,
   // same database rows.
@@ -233,4 +233,55 @@ test('export/import roundtrip; unknown docs and bad envelopes rejected', async (
   });
   assert.equal({}.polluted, undefined);
   assert.deepEqual(a.get().revoked, {});
+});
+
+test('M6: .bak holds the PREVIOUS good envelope, not the new one', async () => {
+  const doc = store.defineDoc('zen_pro', { file: docFile('zen_pro') });
+  doc.get().revoked = { first: 1 }; doc.save();
+  doc.get().revoked = { second: 2 }; doc.save();
+  const bak = JSON.parse(fs.readFileSync(`${docFile('zen_pro')}.bak`, 'utf8'));
+  assert.deepEqual(bak.data.revoked, { first: 1 });
+  const main = JSON.parse(fs.readFileSync(docFile('zen_pro'), 'utf8'));
+  assert.deepEqual(main.data.revoked, { second: 2 });
+});
+
+test('M6: import is atomic - a bad doc leaves everything untouched', async () => {
+  const a = store.defineDoc('zen_pro', { file: docFile('zen_pro') });
+  a.get().revoked = { keep: 1 }; a.save();
+  assert.throws(() => store.importSnapshot({
+    format: 'zen-store-export',
+    docs: { zen_pro: { data: { revoked: { changed: 1 } } },
+            evil: { data: {} } },
+  }), /unknown document/);
+  assert.deepEqual(a.get().revoked, { keep: 1 });
+});
+
+test('M7: sslmode=disable to a remote host is refused', async () => {
+  store._setPgLoaderForTests(fakePgLoader);
+  store.defineDoc('zen_pro', { file: docFile('zen_pro') });
+  const status = await store.initPersistentStore(
+    'postgres://u:p@db.example.com/zen?sslmode=disable');
+  assert.equal(status.backend, 'file');
+  assert.match(status.lastError, /plaintext/);
+});
+
+test('M6/M3: HMAC-signed + encrypted envelope round-trips', async () => {
+  process.env.ZEN_STORE_HMAC_SECRET = 'test-hmac-secret';
+  process.env.ZEN_STORE_ENCRYPTION_KEY = 'a'.repeat(64);
+  try {
+    const doc = store.defineDoc('zen_pro', { file: docFile('zen_pro') });
+    doc.get().revoked = { secretish: 1 }; doc.save();
+    const raw = fs.readFileSync(docFile('zen_pro'), 'utf8');
+    assert.ok(!raw.includes('secretish'), 'plaintext must not be on disk');
+    assert.ok(JSON.parse(raw).__zenStore.hmac);
+    assert.deepEqual(doc.reload().revoked, { secretish: 1 });
+    // Tampered ciphertext is rejected and .bak recovers.
+    const tampered = JSON.parse(raw);
+    tampered.enc.ct = Buffer.from('garbagegarbage').toString('base64');
+    fs.writeFileSync(docFile('zen_pro'), JSON.stringify(tampered));
+    assert.deepEqual(doc.reload().revoked, { secretish: 1 });
+  } finally {
+    delete process.env.ZEN_STORE_HMAC_SECRET;
+    delete process.env.ZEN_STORE_ENCRYPTION_KEY;
+  }
 });

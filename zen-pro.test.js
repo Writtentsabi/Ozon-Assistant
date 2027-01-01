@@ -16,9 +16,9 @@ process.env.ZEN_OWNER_CODE_SHA256 = sha('owner-code-123456');
 
 const zp = await import('./zen-pro.js');
 
-function fakeReq({ headers = {}, body = {}, ip = '1.2.3.4' } = {}) {
+function fakeReq({ headers = {}, body = {}, ip = '1.2.3.4', query = {} } = {}) {
   return {
-    headers, body, ip,
+    headers, body, ip, query,
     get(name) { return headers[String(name).toLowerCase()]; },
   };
 }
@@ -117,7 +117,7 @@ test('quota: flag off fails open, owner bypasses when on', async () => {
   process.env.ZEN_PRO_ENABLED = 'true';
   const owner = await runGate(gate, fakeReq({ headers: { 'x-zen-owner-code': 'owner-code-123456' } }));
   assert.equal(owner.next, true);
-  assert.equal(owner.res.headers['X-Zen-Owner'], '1');
+  assert.equal(owner.res.headers['X-Zen-Owner'], undefined); // M1: no oracle header
 });
 
 test('Z2: agent gate counts server-side; step:2 cannot bypass', async () => {
@@ -233,11 +233,19 @@ test('entitlement routes read JSON body (Z1 handler level)', async () => {
   res = await run('POST /api/entitlement/verify',
     fakeReq({ body: { purchaseToken: 'tok', installId: 'install-a' } }));
   assert.equal(res.body.reason, 'not_configured');
-  // RTDN with a body: ack 204.
+  // H3 RTDN: unauthenticated -> 401 (Zen Pro on, Play key set);
+  // with the shared secret + our packageName -> ack 204.
+  process.env.PLAY_STORE_KEY_JSON = '{}';
+  process.env.RTDN_SHARED_SECRET = 'rtdn-test-secret';
+  const rtdnBody = { message: { data: Buffer.from(JSON.stringify(
+    { packageName: 'oxy.ozon.browser' })).toString('base64') } };
+  res = await run('POST /api/play/rtdn', fakeReq({ body: rtdnBody }));
+  assert.equal(res.statusCode, 401);
   res = await run('POST /api/play/rtdn', fakeReq({
-    body: { message: { data: Buffer.from(JSON.stringify({})).toString('base64') } },
-  }));
+    body: rtdnBody, query: { token: 'rtdn-test-secret' } }));
   assert.equal(res.statusCode, 204);
+  delete process.env.RTDN_SHARED_SECRET;
+  delete process.env.PLAY_STORE_KEY_JSON;
 });
 
 test('store export/import routes are owner-only', async () => {
@@ -285,4 +293,77 @@ test('store export/import routes are owner-only', async () => {
   // DATABASE_URL took effect without seeing any secret).
   res = await run('GET /api/entitlement/status', fakeReq({}));
   assert.deepEqual(res.body.store, { backend: 'file', durable: false });
+});
+
+test('M10: private/loopback/LAN URLs are not safe agent targets', () => {
+  for (const bad of [
+    'http://192.168.1.1/admin', 'http://10.0.0.5/', 'http://172.16.0.1/',
+    'http://127.0.0.1:3000/', 'http://localhost/', 'http://[::1]/',
+    'http://169.254.169.254/latest/meta-data/', 'http://router.local/',
+    'http://intranet/', 'https://user:pass@example.com/',
+  ]) assert.equal(zp.isSafeHttpUrl(bad), false, bad);
+  assert.equal(zp.isSafeHttpUrl('https://example.com/page'), true);
+  assert.equal(zp.isSafeHttpUrl('http://8.8.8.8/'), true);
+});
+
+test('M2: every cost endpoint kind has a quota bucket', () => {
+  for (const kind of ['image', 'quiz', 'tts', 'title', 'weather', 'news', 'releaseNotes']) {
+    assert.ok(zp.FREE_LIMITS[kind] > 0, kind);
+    assert.ok(zp.PRO_LIMITS[kind] > zp.FREE_LIMITS[kind], kind);
+  }
+  assert.ok(zp.FREE_LIMITS.image < zp.FREE_LIMITS.message);
+});
+
+function fakePublisher(state, obfuscated = '') {
+  return () => ({
+    purchases: {
+      subscriptionsv2: { get: async () => ({ data: {
+        subscriptionState: state,
+        acknowledgementState: 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED',
+        lineItems: [{ productId: 'zen_pro',
+          expiryTime: new Date(Date.now() + 86400000).toISOString() }],
+        externalAccountIdentifiers: { obfuscatedExternalAccountId: obfuscated },
+      } }) },
+      subscriptions: { acknowledge: async () => ({}) },
+    },
+  });
+}
+
+test('M5: ON_HOLD revokes immediately despite future expiry', async () => {
+  const ok = await zp.verifyPurchase(
+    fakePublisher('SUBSCRIPTION_STATE_ACTIVE'), 'token-hold', 'install-a');
+  assert.ok(zp.readEntitlement(ok.entitlement, 'install-a'));
+  const held = await zp.verifyPurchase(
+    fakePublisher('SUBSCRIPTION_STATE_ON_HOLD'), 'token-hold', null);
+  assert.equal(held.pro, false);
+  assert.equal(zp.readEntitlement(ok.entitlement, 'install-a'), null);
+});
+
+test('M4: rebind after cooldown moves binding and kills old token', async () => {
+  const ok = await zp.verifyPurchase(
+    fakePublisher('SUBSCRIPTION_STATE_ACTIVE'), 'token-rebind', 'install-a');
+  // Within cooldown: refused.
+  const early = await zp.verifyPurchase(
+    fakePublisher('SUBSCRIPTION_STATE_ACTIVE'), 'token-rebind', 'install-b');
+  assert.equal(early.reason, 'binding_mismatch');
+  // Age the binding past the cooldown, then rebind succeeds.
+  const parsed = JSON.parse(fs.readFileSync(process.env.ZEN_PRO_STORE_FILE, 'utf8'));
+  const data = parsed.data || parsed;
+  data.entitlements[sha('token-rebind')].boundAt = Date.now() - 31 * 86400000;
+  fs.writeFileSync(process.env.ZEN_PRO_STORE_FILE, JSON.stringify(data));
+  zp._resetStoreCacheForTests();
+  const moved = await zp.verifyPurchase(
+    fakePublisher('SUBSCRIPTION_STATE_ACTIVE'), 'token-rebind', 'install-b');
+  assert.equal(moved.pro, true);
+  assert.ok(zp.readEntitlement(moved.entitlement, 'install-b'));
+  assert.equal(zp.readEntitlement(ok.entitlement, 'install-a'), null);
+});
+
+test('M6: prune caps within-month usage keys', () => {
+  const store = { usage: {}, revoked: {}, entitlements: {} };
+  for (let i = 0; i < 50; i += 1) store.usage[`${month()}:ip:${i}`] = { message: 1 };
+  process.env.ZEN_MAX_USAGE_KEYS = '10';
+  zp.pruneStore(store);
+  delete process.env.ZEN_MAX_USAGE_KEYS;
+  assert.equal(Object.keys(store.usage).length, 10);
 });

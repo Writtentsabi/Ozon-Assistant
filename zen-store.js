@@ -15,10 +15,12 @@
 //     to the connection string the database provider gives you.
 //     The table (zen_kv) is created automatically; existing file
 //     data is migrated up on first boot. No other env var needed.
-//     Optional: ZEN_DB_SSL=disable|require|verify (default:
-//     require with a non-verified certificate for remote hosts,
-//     off for localhost; use verify if your provider gives you a
-//     CA-verifiable endpoint).
+//     Optional: ZEN_DB_SSL=verify|insecure|disable (default:
+//     TLS with certificate verification for remote hosts, off
+//     for localhost. `insecure` = encrypted but unverified, only
+//     if your provider cannot present a verifiable cert.
+//     `disable`/sslmode=disable on a remote host is refused
+//     unless ZEN_DB_ALLOW_PLAINTEXT=true is also set.)
 //  2. Atomic JSON files (the previous behaviour, hardened):
 //     tmp+rename writes with fsync, a .bak of the last good
 //     state, a checksum envelope, corrupt files quarantined
@@ -56,6 +58,7 @@ const docs = new Map(); // name -> doc record
 let backend = 'file'; // 'file' | 'postgres'
 let pool = null;
 let initPromise = null;
+let initGeneration = 0;
 let initPermanentFailure = false;
 let retryTimer = null;
 let lastWriteAt = 0;
@@ -71,9 +74,58 @@ function safeError(e) {
 }
 const checksum = (data) => crypto.createHash('sha256')
   .update(JSON.stringify(data)).digest('hex');
+// M6: if ZEN_STORE_HMAC_SECRET is set, envelopes are HMAC-SHA256
+// signed (tamper-evident against someone who can rewrite the
+// file but does not know the secret). Legacy plain-checksum
+// envelopes are still read once and rewritten signed, unless
+// ZEN_STORE_REQUIRE_HMAC=true.
+const hmacChecksum = (data) => {
+  const secret = process.env.ZEN_STORE_HMAC_SECRET || '';
+  return secret ? crypto.createHmac('sha256', secret)
+    .update(JSON.stringify(data)).digest('hex') : null;
+};
+// Optional encryption at rest for the file mirror (chat history
+// is plaintext otherwise, M3): ZEN_STORE_ENCRYPTION_KEY = 32-byte
+// hex or base64 key the owner sets himself. AES-256-GCM envelope.
+// Postgres rows and owner export remain plaintext JSON - treat
+// both as sensitive; this protects the on-disk file only.
+function storeEncryptionKey() {
+  const raw = (process.env.ZEN_STORE_ENCRYPTION_KEY || '').trim();
+  if (!raw) return null;
+  const key = /^[0-9a-f]{64}$/i.test(raw) ? Buffer.from(raw, 'hex')
+    : Buffer.from(raw, 'base64');
+  if (key.length !== 32) {
+    throw new Error('ZEN_STORE_ENCRYPTION_KEY must be 32 bytes (hex or base64)');
+  }
+  return key;
+}
+function encryptData(data) {
+  const key = storeEncryptionKey();
+  if (!key) return null;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ct = Buffer.concat([cipher.update(JSON.stringify(data), 'utf8'), cipher.final()]);
+  return { alg: 'aes-256-gcm', iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'), ct: ct.toString('base64') };
+}
+function decryptData(enc) {
+  const key = storeEncryptionKey();
+  if (!key) throw new Error('store file is encrypted but ZEN_STORE_ENCRYPTION_KEY is not set');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key,
+    Buffer.from(enc.iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(enc.tag, 'base64'));
+  return JSON.parse(Buffer.concat([
+    decipher.update(Buffer.from(enc.ct, 'base64')), decipher.final(),
+  ]).toString('utf8'));
+}
 const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-function stripDangerousKeys(obj) {
-  for (const k of ['__proto__', 'constructor', 'prototype']) delete obj[k];
+function stripDangerousKeys(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 12) return obj;
+  if (Array.isArray(obj)) { for (const v of obj) stripDangerousKeys(v, depth + 1); return obj; }
+  for (const k of Object.keys(obj)) {
+    if (['__proto__', 'constructor', 'prototype'].includes(k)) delete obj[k];
+    else stripDangerousKeys(obj[k], depth + 1);
+  }
   return obj;
 }
 
@@ -85,13 +137,23 @@ function readDocFile(file) {
   const raw = fs.readFileSync(file, 'utf8');
   const parsed = JSON.parse(raw);
   if (!isPlainObject(parsed)) throw new Error('store file is not an object');
-  if (isPlainObject(parsed.__zenStore) && 'data' in parsed) {
-    if (!isPlainObject(parsed.data)) throw new Error('store envelope data is not an object');
-    if (parsed.__zenStore.checksum
-        && parsed.__zenStore.checksum !== checksum(parsed.data)) {
+  if (isPlainObject(parsed.__zenStore) && ('data' in parsed || 'enc' in parsed)) {
+    const data = 'enc' in parsed ? decryptData(parsed.enc) : parsed.data;
+    if (!isPlainObject(data)) throw new Error('store envelope data is not an object');
+    const meta = parsed.__zenStore;
+    if (meta.hmac) {
+      const expected = hmacChecksum(data);
+      if (!expected || meta.hmac.length !== expected.length
+          || !crypto.timingSafeEqual(Buffer.from(meta.hmac), Buffer.from(expected))) {
+        throw new Error('store HMAC mismatch');
+      }
+    } else if (process.env.ZEN_STORE_REQUIRE_HMAC === 'true'
+        && process.env.ZEN_STORE_HMAC_SECRET) {
+      throw new Error('store envelope is not HMAC-signed');
+    } else if (meta.checksum && meta.checksum !== checksum(data)) {
       throw new Error('store checksum mismatch');
     }
-    return { data: parsed.data, savedAt: Number(parsed.__zenStore.savedAt) || 0 };
+    return { data, savedAt: Number(meta.savedAt) || 0 };
   }
   let savedAt = 0;
   try { savedAt = fs.statSync(file).mtimeMs; } catch (_) { }
@@ -120,15 +182,39 @@ function atomicWriteFile(file, text) {
   } catch (_) { }
 }
 function writeDocFile(doc, serialized) {
+  const hmac = hmacChecksum(doc.data);
+  const enc = encryptData(doc.data);
   const envelope = JSON.stringify({
-    __zenStore: { v: 1, savedAt: doc.savedAt, checksum: checksum(doc.data) },
-    data: doc.data,
+    __zenStore: { v: 1, savedAt: doc.savedAt, checksum: checksum(doc.data),
+      ...(hmac ? { hmac } : {}), ...(enc ? { encrypted: true } : {}) },
+    ...(enc ? { enc } : { data: doc.data }),
   });
   if (Buffer.byteLength(envelope) > MAX_DOC_BYTES) {
     throw new Error(`document ${doc.name} exceeds ${MAX_DOC_BYTES} bytes; not persisted`);
   }
-  atomicWriteFile(doc.file, envelope);
-  try { atomicWriteFile(`${doc.file}.bak`, envelope); } catch (_) { }
+  // M6: .bak must be the PREVIOUS good envelope, not a copy of
+  // the new one, so a logically-bad (but well-formed) write can
+  // be rolled back. Renaming main -> .bak is atomic and avoids
+  // the old second full write+fsync on every quota hit. If the
+  // new write fails, the previous main is restored.
+  let rotated = false;
+  try {
+    if (fs.existsSync(doc.file)) {
+      fs.renameSync(doc.file, `${doc.file}.bak`);
+      rotated = true;
+    }
+    atomicWriteFile(doc.file, envelope);
+  } catch (e) {
+    if (rotated && !fs.existsSync(doc.file)) {
+      try { fs.renameSync(`${doc.file}.bak`, doc.file); } catch (_) { }
+    }
+    throw e;
+  }
+  if (!rotated) {
+    // First ever write: seed .bak with a real copy (never a
+    // hardlink - in-place corruption of main would hit both).
+    try { atomicWriteFile(`${doc.file}.bak`, envelope); } catch (_) { }
+  }
   return serialized;
 }
 
@@ -231,7 +317,7 @@ async function upsertDoc(doc) {
      VALUES ($1, $2::jsonb, to_timestamp($3 / 1000.0))
      ON CONFLICT (key) DO UPDATE
        SET value = EXCLUDED.value, saved_at = EXCLUDED.saved_at
-       WHERE zen_kv.saved_at <= EXCLUDED.saved_at`,
+       WHERE zen_kv.saved_at < EXCLUDED.saved_at`,
     [doc.name, serialized, doc.savedAt],
   );
   doc.lastPgHash = hash;
@@ -271,18 +357,22 @@ export async function flushStore() {
 
 function sslOption(url) {
   const mode = (process.env.ZEN_DB_SSL || '').trim().toLowerCase();
-  if (mode === 'disable') return false;
-  if (mode === 'verify') return { rejectUnauthorized: true };
   const host = url.hostname.toLowerCase();
-  if (host === 'localhost' || host === '127.0.0.1' || host === '::1'
-      || url.searchParams.get('sslmode') === 'disable') return false;
-  // Managed free Postgres (Neon/Supabase/Render) requires TLS but
-  // presents certificates node cannot verify without their CA;
-  // encrypted-but-unverified is the standard pg setup there.
-  return { rejectUnauthorized: false };
+  const local = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  if (mode === 'verify' || mode === 'require') return { rejectUnauthorized: true };
+  if (mode === 'insecure') return { rejectUnauthorized: false };
+  if (mode === 'disable' || url.searchParams.get('sslmode') === 'disable') {
+    // M7: never silently drop TLS to a remote database because a
+    // copied connection string said sslmode=disable.
+    if (local || process.env.ZEN_DB_ALLOW_PLAINTEXT === 'true') return false;
+    throw new Error('refusing plaintext Postgres connection to a remote host '
+      + '(remove sslmode=disable, or set ZEN_DB_ALLOW_PLAINTEXT=true if you really mean it)');
+  }
+  if (local) return false;
+  return { rejectUnauthorized: true };
 }
 
-async function initPostgres(databaseUrl) {
+async function initPostgres(databaseUrl, generation = initGeneration) {
   let url;
   try {
     url = new URL(databaseUrl);
@@ -306,7 +396,8 @@ async function initPostgres(databaseUrl) {
   }
   // We set ssl explicitly; drop sslmode/channel_binding so pg
   // version differences in parsing them cannot break the boot.
-  const ssl = sslOption(url);
+  let ssl;
+  try { ssl = sslOption(url); } catch (e) { initPermanentFailure = true; throw e; }
   url.searchParams.delete('sslmode');
   url.searchParams.delete('channel_binding');
   const candidate = new Pool({
@@ -321,6 +412,7 @@ async function initPostgres(databaseUrl) {
     lastError = safeError(e);
     console.error('[store] postgres pool error:', lastError);
   });
+  const stale = () => generation !== initGeneration;
   try {
     await candidate.query(
       `CREATE TABLE IF NOT EXISTS zen_kv (
@@ -329,6 +421,7 @@ async function initPostgres(databaseUrl) {
          saved_at timestamptz NOT NULL DEFAULT now()
        )`,
     );
+    if (stale()) throw new Error('postgres init superseded');
     pool = candidate;
     backend = 'postgres';
     // Merge each document: newer savedAt wins. A fresh deploy has
@@ -337,12 +430,13 @@ async function initPostgres(databaseUrl) {
     // newer than the row (writes that never reached Postgres
     // before a restart on the same disk) re-seeds the row.
     for (const doc of docs.values()) {
+      if (stale()) throw new Error('postgres init superseded');
       doc.handle.get(); // ensure file copy is loaded
       const res = await pool.query(
         'SELECT value, saved_at FROM zen_kv WHERE key = $1', [doc.name]);
       const row = res.rows?.[0];
       const rowSavedAt = row ? Date.parse(row.saved_at) || 0 : 0;
-      if (row && rowSavedAt > doc.savedAt) {
+      if (row && rowSavedAt >= doc.savedAt) { // M7 tie: Postgres is canonical
         doc.data = stripDangerousKeys(doc.sanitize(
           typeof row.value === 'string' ? JSON.parse(row.value) : row.value));
         doc.savedAt = rowSavedAt;
@@ -353,8 +447,7 @@ async function initPostgres(databaseUrl) {
       }
     }
   } catch (e) {
-    backend = 'file';
-    pool = null;
+    if (pool === candidate) { backend = 'file'; pool = null; }
     try { await candidate.end(); } catch (_) { }
     throw e;
   }
@@ -367,36 +460,54 @@ async function initPostgres(databaseUrl) {
 // without a redeploy. The savedAt merge makes late pickup safe.
 export function initPersistentStore(databaseUrl = process.env.DATABASE_URL) {
   if (initPromise) return initPromise;
-  initPromise = (async () => {
+  const generation = ++initGeneration;
+  const underlying = (async () => {
     if (!databaseUrl) {
       console.log('[store] DATABASE_URL not set; using file store '
         + '(ephemeral on Render free - state resets on redeploy)');
       return storeStatus();
     }
     try {
-      await Promise.race([
-        initPostgres(databaseUrl),
-        new Promise((_, reject) => {
-          setTimeout(() => reject(new Error('postgres init timed out')), INIT_TIMEOUT_MS)
-            .unref?.();
-        }),
-      ]);
+      await initPostgres(databaseUrl, generation);
       lastError = '';
       console.log('[store] postgres backend active (zen_kv); file mirror kept');
     } catch (e) {
-      lastError = safeError(e);
-      console.error('[store] postgres unavailable, using file store:', lastError);
-      if (!initPermanentFailure && !retryTimer) {
-        retryTimer = setTimeout(() => {
-          retryTimer = null;
-          initPromise = null;
-          initPersistentStore(databaseUrl);
-        }, RETRY_INIT_MS);
-        retryTimer.unref?.();
+      if (generation === initGeneration) {
+        lastError = safeError(e);
+        console.error('[store] postgres unavailable, using file store:', lastError);
+      }
+      {
+        // Also retry after a boot-timeout-staled attempt.
+        if (!initPermanentFailure && !retryTimer) {
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            initPromise = null;
+            initPersistentStore(databaseUrl);
+          }, RETRY_INIT_MS);
+          retryTimer.unref?.();
+        }
       }
     }
     return storeStatus();
   })();
+  // M7: boot waits at most INIT_TIMEOUT_MS, but the underlying
+  // attempt is never abandoned-and-duplicated: on timeout its
+  // generation goes stale (it aborts before merging / becoming
+  // the pool, and closes its candidate), and initPromise stays
+  // set until it settles, so no second pool/merge can start.
+  initPromise = Promise.race([
+    underlying,
+    new Promise((resolve) => {
+      setTimeout(() => {
+        if (generation === initGeneration) initGeneration += 1; // stale it
+        resolve(storeStatus());
+      }, INIT_TIMEOUT_MS).unref?.();
+    }),
+  ]);
+  underlying.finally(() => {
+    // Allow a later retry once this attempt has fully settled.
+    if (initPromise) initPromise = null;
+  });
   return initPromise;
 }
 
@@ -435,12 +546,26 @@ export function importSnapshot(snapshot) {
       || !isPlainObject(snapshot.docs)) {
     throw new Error('not a zen-store-export snapshot');
   }
-  const imported = [];
+  if (JSON.stringify(snapshot).length > MAX_DOC_BYTES * 4) {
+    throw new Error('snapshot too large');
+  }
+  // M6: validate EVERYTHING before mutating anything, so a bad
+  // document late in the snapshot cannot leave a partial import.
+  const plan = [];
   for (const [name, entry] of Object.entries(snapshot.docs)) {
     const doc = docs.get(name);
     if (!doc) throw new Error(`unknown document in snapshot: ${name}`);
     const data = isPlainObject(entry) && 'data' in entry ? entry.data : entry;
     if (!isPlainObject(data)) throw new Error(`document ${name} is not an object`);
+    if (JSON.stringify(data).length > MAX_DOC_BYTES) {
+      throw new Error(`document ${name} is too large`);
+    }
+    // Sanitize a clone up-front; a throwing sanitizer aborts all.
+    plan.push([doc, name, stripDangerousKeys(structuredClone(doc.sanitize(
+      structuredClone(data))))]);
+  }
+  const imported = [];
+  for (const [doc, name, data] of plan) {
     doc.handle.replace(data);
     imported.push(name);
   }
@@ -455,7 +580,7 @@ export async function _resetStoreForTests() {
   retryTimer = null; pgRetryTimer = null;
   pgQueue.clear();
   if (pool) { try { await pool.end(); } catch (_) { } }
-  pool = null; backend = 'file'; initPromise = null;
+  pool = null; backend = 'file'; initPromise = null; initGeneration += 1;
   initPermanentFailure = false; lastError = ''; lastWriteAt = 0;
   pgLoader = () => import('pg');
   docs.clear();

@@ -12,8 +12,10 @@ import crypto from 'crypto';
 import path from 'path';
 import { defineDoc, storeStatus, exportSnapshot, importSnapshot } from './zen-store.js';
 
-export const FREE_LIMITS = { message: 30, agent: 5, summary: 10, connector: 50, youtube: 3 };
-export const PRO_LIMITS = { message: 2000, agent: 300, summary: 500, connector: 3000, youtube: 100 };
+export const FREE_LIMITS = { message: 30, agent: 5, summary: 10, connector: 50, youtube: 3,
+  image: 5, quiz: 20, tts: 30, title: 100, weather: 1000, news: 1000, releaseNotes: 100 };
+export const PRO_LIMITS = { message: 2000, agent: 300, summary: 500, connector: 3000, youtube: 100,
+  image: 100, quiz: 500, tts: 1000, title: 2000, weather: 10000, news: 10000, releaseNotes: 1000 };
 const PRODUCT_ID = process.env.ZEN_PRO_PRODUCT_ID || 'zen_pro';
 const PACKAGE = process.env.PACKAGE_NAME || 'oxy.ozon.browser';
 // Free quota is keyed by install id, which a data-clear resets.
@@ -52,19 +54,37 @@ const ownerCodeCache = new Map(); // sha(code) -> true, bounded
 // cannot force a scrypt run on every request (the rate-limiter
 // skip check calls isOwner); distinct guesses still pay scrypt.
 const ownerCodeFailCache = new Map(); // sha(code) -> expiry
+// M1: hard budget on scrypt runs (global + per-IP). isOwner is
+// called from rate-limiter skip checks, i.e. before limiting, so
+// distinct guesses must not each buy ~50-100ms of blocking CPU.
+// Cached successes bypass; excess attempts fail closed fast.
+const ownerScryptBudget = { windowStart: 0, count: 0, byIp: new Map() };
+function scryptBudgetAllows(ip) {
+  const now = Date.now();
+  if (now - ownerScryptBudget.windowStart >= 60 * 1000) {
+    ownerScryptBudget.windowStart = now; ownerScryptBudget.count = 0;
+    ownerScryptBudget.byIp.clear();
+  }
+  const key = String(ip || 'anon');
+  const ipCount = ownerScryptBudget.byIp.get(key) || 0;
+  if (ownerScryptBudget.count >= 30 || ipCount >= 10) return false;
+  ownerScryptBudget.count += 1;
+  ownerScryptBudget.byIp.set(key, ipCount + 1);
+  return true;
+}
 export function hashOwnerCode(code, salt = crypto.randomBytes(16)) {
   const N = 16384; const r = 8; const p = 1;
   const hash = crypto.scryptSync(String(code), salt, 32, { N, r, p });
   return `scrypt$${N}$${r}$${p}$${salt.toString('base64')}$${hash.toString('base64')}`;
 }
-function verifyOwnerCode(code) {
+function verifyOwnerCode(code, ip) {
   if (!code) return false;
   const cacheKey = sha(code);
   if (ownerCodeCache.get(cacheKey)) return true;
   if ((ownerCodeFailCache.get(cacheKey) || 0) > Date.now()) return false;
   let ok = false;
   const scryptEnv = (process.env.ZEN_OWNER_CODE_SCRYPT || '').trim();
-  if (scryptEnv) {
+  if (scryptEnv && scryptBudgetAllows(ip)) {
     try {
       const [tag, n, r, p, saltB64, hashB64] = scryptEnv.split('$');
       const N = Number(n); const rr = Number(r); const pp = Number(p);
@@ -85,14 +105,14 @@ function verifyOwnerCode(code) {
     ownerCodeCache.set(cacheKey, true);
   } else if (scryptEnv) {
     if (ownerCodeFailCache.size > 1000) ownerCodeFailCache.clear();
-    ownerCodeFailCache.set(cacheKey, Date.now() + 60 * 1000);
+    ownerCodeFailCache.set(cacheKey, Date.now() + 10 * 60 * 1000);
   }
   return ok;
 }
 export function isOwner(req) {
   try {
     const code = String(req.get?.('x-zen-owner-code') || req.body?.ownerCode || '');
-    if (code && verifyOwnerCode(code)) return true;
+    if (code && verifyOwnerCode(code, req.ip)) return true;
     const allow = (process.env.ZEN_OWNER_INSTALL_HASHES || '')
       .split(',').map((v) => v.trim().toLowerCase()).filter(Boolean);
     const install = String(req.get?.('x-zen-install') || req.body?.installId || '');
@@ -141,6 +161,18 @@ export function pruneStore(store, now = Date.now()) {
   for (const k of Object.keys(store.usage)) {
     if (!k.startsWith(`${month}:`)) delete store.usage[k];
   }
+  // M6: bound within-month growth (install/IP rotation) so every
+  // save stays O(cap), not O(attackers). IP-ceiling keys go first.
+  const maxUsage = Number(process.env.ZEN_MAX_USAGE_KEYS || 10000);
+  let usageKeys = Object.keys(store.usage);
+  if (usageKeys.length > maxUsage) {
+    const ipKeys = usageKeys.filter((k) => k.includes(':ip:'));
+    for (const k of ipKeys.slice(0, usageKeys.length - maxUsage)) delete store.usage[k];
+    usageKeys = Object.keys(store.usage);
+    for (const k of usageKeys.slice(0, Math.max(0, usageKeys.length - maxUsage))) {
+      delete store.usage[k];
+    }
+  }
   for (const [th, ent] of Object.entries(store.entitlements)) {
     if (ent && ent.expiry && ent.expiry < now - 90 * 24 * 3600 * 1000) {
       delete store.entitlements[th];
@@ -160,6 +192,7 @@ function saveStore(store) {
 export function _resetStoreCacheForTests() {
   zenProDoc.reload();
   ownerCodeCache.clear(); ownerCodeFailCache.clear();
+  ownerScryptBudget.count = 0; ownerScryptBudget.byIp.clear();
 }
 
 // ----------------------------------------------------------------
@@ -172,8 +205,10 @@ function signEntitlement(payload) {
 }
 // installId: when the token was bound at verify time, it only
 // counts as pro for that same install (audit: token sharing).
-// Legacy tokens bound to sha('') (verified without an install id)
-// stay unbound so nobody is locked out by the upgrade.
+// M4: unbound legacy tokens (install ''/sha('')) are rejected -
+// they were shareable by anyone. The app re-verifies with its
+// install id and gets a bound token. Escape hatch for a staged
+// rollout only: ZEN_ALLOW_UNBOUND_ENTITLEMENT=true.
 export function readEntitlement(token, installId) {
   if (!token || !process.env.ZEN_PRO_SECRET) return null;
   const [body, sig] = String(token).split('.');
@@ -185,11 +220,15 @@ export function readEntitlement(token, installId) {
   try {
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
     if (!payload.pro || payload.exp < Date.now()) return null;
-    if (payload.install && payload.install !== sha('')) {
-      if (!installId || payload.install !== sha(installId)) return null;
-    }
+    const unbound = !payload.install || payload.install === sha('');
+    if (unbound && process.env.ZEN_ALLOW_UNBOUND_ENTITLEMENT !== 'true') return null;
+    if (!unbound && (!installId || payload.install !== sha(installId))) return null;
     const store = loadStore();
     if (payload.th && store.revoked[payload.th]) return null;
+    // A rebind (new phone) invalidates tokens issued to the old
+    // install even though their HMAC/expiry are still fine.
+    const bound = payload.th ? store.entitlements[payload.th]?.install : '';
+    if (bound && bound !== sha('') && payload.install !== bound) return null;
     return payload;
   } catch (_) { return null; }
 }
@@ -200,6 +239,11 @@ export function isProRequest(req) {
   return Boolean(readEntitlement(req.get?.('x-zen-entitlement'), requestInstallId(req)));
 }
 
+const INACTIVE_STATES = new Set([
+  'SUBSCRIPTION_STATE_ON_HOLD',
+  'SUBSCRIPTION_STATE_PAUSED',
+  'SUBSCRIPTION_STATE_EXPIRED',
+]);
 const ACTIVE_STATES = new Set([
   'SUBSCRIPTION_STATE_ACTIVE',
   'SUBSCRIPTION_STATE_IN_GRACE_PERIOD',
@@ -226,14 +270,29 @@ export async function verifyPurchase(getPublisher, purchaseToken, installId) {
   //    at purchase time; if Play reports one, it must match.
   // 2) Server-side: a token already bound to another install
   //    cannot be re-bound by presenting it from a new install.
+  // M4 rebind: a token bound to another install may move (new
+  // phone / reinstall) at most once per cooldown (default 30d);
+  // the move invalidates the old install's tokens via the store
+  // binding check in readEntitlement. Legacy bindings without a
+  // boundAt timestamp may move once immediately. Within the
+  // cooldown, sharing stays refused.
+  let rebind = false;
   if (installId) {
-    const playObfuscated = sub.externalAccountIdentifiers?.obfuscatedExternalAccountId || '';
-    if (playObfuscated && !timingEq(playObfuscated.toLowerCase(), sha(installId))) {
-      return { pro: false, reason: 'binding_mismatch', state: sub.subscriptionState || '',
-        expiryTime: line?.expiryTime || null, entitlement: '', entitlementExpiry: 0 };
+    const installHash = sha(installId);
+    const boundElsewhere = existing?.install && existing.install !== sha('')
+      && existing.install !== installHash;
+    if (boundElsewhere) {
+      const cooldownMs = Number(process.env.ZEN_REBIND_COOLDOWN_DAYS || 30) * 86400000;
+      const boundAt = Number(existing.boundAt) || 0;
+      if (boundAt && Date.now() - boundAt < cooldownMs) {
+        return { pro: false, reason: 'binding_mismatch', state: sub.subscriptionState || '',
+          expiryTime: line?.expiryTime || null, entitlement: '', entitlementExpiry: 0 };
+      }
+      rebind = true;
     }
-    if (existing?.install && existing.install !== sha('')
-        && existing.install !== sha(installId)) {
+    const playObfuscated = sub.externalAccountIdentifiers?.obfuscatedExternalAccountId || '';
+    if (!rebind && playObfuscated
+        && !timingEq(playObfuscated.toLowerCase(), installHash)) {
       return { pro: false, reason: 'binding_mismatch', state: sub.subscriptionState || '',
         expiryTime: line?.expiryTime || null, entitlement: '', entitlementExpiry: 0 };
     }
@@ -249,16 +308,20 @@ export async function verifyPurchase(getPublisher, purchaseToken, installId) {
       });
     } catch (e) { console.error('Zen Pro acknowledge:', e.message); }
   }
+  const newInstall = installId ? sha(installId) : (existing?.install || '');
   store.entitlements[tokenHash] = {
     state: sub.subscriptionState || '', expiry,
-    install: installId ? sha(installId) : (existing?.install || ''),
+    install: newInstall,
+    boundAt: (rebind || !existing || existing.install !== newInstall)
+      ? Date.now() : (existing.boundAt || 0),
     updated: Date.now(),
   };
   if (pro) {
     delete store.revoked[tokenHash];
-  } else if (expiry && expiry <= Date.now()) {
-    // Confirmed lapsed/refunded subscription: revoke outstanding
-    // entitlement tokens instead of letting them ride to expiry.
+  } else if ((expiry && expiry <= Date.now())
+      || INACTIVE_STATES.has(sub.subscriptionState)) {
+    // M5: ON_HOLD/PAUSED/EXPIRED revoke immediately, even with a
+    // future expiryTime; do not let issued tokens ride up to 7d.
     store.revoked[tokenHash] = Date.now();
   }
   saveStore(store);
@@ -330,11 +393,25 @@ export function refundQuota(req) {
 // Move a reserved unit to another kind (chat message that turned
 // into a connector call). No limit re-check: the work is done;
 // the unit simply lands in the right bucket.
-export function swapQuotaKind(req, toKind) {
+export function swapQuotaKind(req, toKind, res) {
   const q = req.zenQuota;
-  if (!q || q.settled || q.kind === toKind || !(toKind in FREE_LIMITS)) return;
+  if (!q || q.settled || q.kind === toKind || !(toKind in FREE_LIMITS)) return true;
   try {
     const store = loadStore();
+    // L9: re-check the destination bucket before moving the unit.
+    const entitlement = readEntitlement(req.get?.('x-zen-entitlement'), requestInstallId(req));
+    const limit = (entitlement ? PRO_LIMITS : FREE_LIMITS)[toKind];
+    const used = store.usage[q.key]?.[toKind] || 0;
+    const ipUsed = q.ipKey ? (store.usage[q.ipKey]?.[toKind] || 0) : 0;
+    if (used >= limit || (q.ipKey && ipUsed >= limit * IP_CEILING_MULTIPLIER)) {
+      refundQuota(req);
+      if (res) {
+        res.status(402).json({ error: 'zen_pro_limit', kind: toKind, used, limit,
+          pro: Boolean(entitlement),
+          message: 'Free Zen limit reached for this month. Zen Pro raises it.' });
+      }
+      return false;
+    }
     for (const key of [q.key, q.ipKey]) {
       if (!key) continue;
       store.usage[key] = store.usage[key] || {};
@@ -343,7 +420,8 @@ export function swapQuotaKind(req, toKind) {
     }
     q.kind = toKind;
     saveStore(store);
-  } catch (e) { console.error('Zen Pro quota swap:', e.message); }
+    return true;
+  } catch (e) { console.error('Zen Pro quota swap:', e.message); return true; }
 }
 
 // Express middleware factory. kind: message|agent|summary|connector|youtube
@@ -351,7 +429,7 @@ export function swapQuotaKind(req, toKind) {
 // exhausted quota returns 402 with a friendly, machine-readable body.
 export function zenProGate(kind, kindFromBody) {
   return (req, res, next) => {
-    if (isOwner(req)) { res.set?.('X-Zen-Owner', '1'); return next(); }
+    if (isOwner(req)) return next(); // M1: no owner oracle header
     if (!zenProEnabled()) return next();
     try {
       const actualKind = kindFromBody ? kindFromBody(req) : kind;
@@ -359,6 +437,8 @@ export function zenProGate(kind, kindFromBody) {
       if (!reserveQuota(req, res, actualKind)) return undefined;
       return next();
     } catch (e) {
+      // L7 conscious choice: gate bugs fail OPEN (never lock the
+      // browser); quota exhaustion is the only 402.
       console.error('Zen Pro gate fail-open:', e.message);
       return next(); // never lock the browser on our bug
     }
@@ -381,9 +461,9 @@ function pruneAgentTasks(now) {
 }
 export function zenAgentGate() {
   return (req, res, next) => {
-    if (isOwner(req)) { res.set?.('X-Zen-Owner', '1'); return next(); }
+    if (isOwner(req)) return next(); // M1: no owner oracle header
     try {
-      const goal = String(req.body?.goal || '').trim().toLowerCase().slice(0, 2000);
+      const goal = String(req.body?.goal || '').trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim().slice(0, 2000); // L7 punctuation variants = same task
       const install = requestInstallId(req) || req.ip || 'anon';
       const taskKey = sha(`${install}|${goal}`);
       const now = Date.now();
@@ -466,12 +546,60 @@ async function noteOwnerResult(req, owner) {
   await new Promise((resolve) => { setTimeout(resolve, 250); });
 }
 
+let googleCertsCache = { at: 0, keys: [] };
+async function verifyGoogleOidc(token) {
+  const audience = (process.env.RTDN_OIDC_AUDIENCE || '').trim();
+  if (!audience || !token) return false;
+  const parts = String(token).split('.');
+  if (parts.length !== 3) return false;
+  let header; let payload;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch (_) { return false; }
+  if (header.alg !== 'RS256' || !header.kid) return false;
+  if (!['accounts.google.com', 'https://accounts.google.com'].includes(payload.iss)) return false;
+  const auds = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  if (!auds.includes(audience)) return false;
+  if (!payload.exp || payload.exp * 1000 < Date.now()) return false;
+  const expectedEmail = (process.env.RTDN_OIDC_SERVICE_ACCOUNT_EMAIL || '').trim().toLowerCase();
+  if (expectedEmail && (String(payload.email || '').toLowerCase() !== expectedEmail
+      || payload.email_verified !== true)) return false;
+  if (Date.now() - googleCertsCache.at > 3600 * 1000 || !googleCertsCache.keys.length) {
+    const upstream = await fetch('https://www.googleapis.com/oauth2/v3/certs',
+      { signal: AbortSignal.timeout(5000) });
+    if (!upstream.ok) return false;
+    const jwks = await upstream.json();
+    googleCertsCache = { at: Date.now(), keys: Array.isArray(jwks.keys) ? jwks.keys : [] };
+  }
+  const jwk = googleCertsCache.keys.find((k) => k.kid === header.kid);
+  if (!jwk) return false;
+  try {
+    const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+    return crypto.verify('RSA-SHA256', Buffer.from(`${parts[0]}.${parts[1]}`),
+      key, Buffer.from(parts[2], 'base64url'));
+  } catch (_) { return false; }
+}
+export async function rtdnAuthenticated(req) {
+  const secret = (process.env.RTDN_SHARED_SECRET || process.env.ZEN_RTDN_SECRET || '').trim();
+  if (secret) {
+    const presented = String(req.get?.('x-rtdn-secret')
+      || req.query?.token || '');
+    if (presented && timingEq(presented, secret)) return true;
+  }
+  const auth = String(req.get?.('authorization') || '');
+  if (auth.startsWith('Bearer ') && process.env.RTDN_OIDC_AUDIENCE) {
+    return verifyGoogleOidc(auth.slice(7));
+  }
+  return false;
+}
+
 export function registerZenProRoutes(app, getPublisher) {
   // NOTE (audit Z1): these routes read req.body, so server.js must
   // register express.json() BEFORE calling registerZenProRoutes.
   const statusLimiter = simpleRateLimit({ windowMs: 60 * 1000, max: 30 });
   const verifyLimiter = simpleRateLimit({ windowMs: 60 * 1000, max: 10 });
-  const rtdnLimiter = simpleRateLimit({ windowMs: 60 * 1000, max: 120 });
+  const rtdnLimiter = simpleRateLimit({ windowMs: 60 * 1000, max: 30 });
 
   app.get('/api/entitlement/status', statusLimiter, async (req, res) => {
     if (!ownerOracleGuard(req, res)) return;
@@ -515,7 +643,8 @@ export function registerZenProRoutes(app, getPublisher) {
       const imported = importSnapshot(req.body);
       return res.json({ imported, store: storeStatus() });
     } catch (e) {
-      return res.status(400).json({ error: `Import rejected: ${e.message}` });
+      console.error('Store import rejected:', e.message);
+      return res.status(400).json({ error: 'Import rejected.' });
     }
   });
   app.post('/api/entitlement/verify', verifyLimiter, async (req, res) => {
@@ -540,20 +669,50 @@ export function registerZenProRoutes(app, getPublisher) {
     }
   });
 
-  // RTDN: Pub/Sub push. Always re-verify with subscriptionsv2;
-  // the notification alone is never trusted for entitlement.
+  // RTDN H3: authenticated Pub/Sub push. Configure ONE of:
+  //  RTDN_SHARED_SECRET (or ZEN_RTDN_SECRET): push URL ?token=...
+  //    or header x-rtdn-secret, timing-safe compared.
+  //  RTDN_OIDC_AUDIENCE (+ optional RTDN_OIDC_SERVICE_ACCOUNT_EMAIL):
+  //    Google-signed OIDC JWT in Authorization: Bearer, verified
+  //    against Google JWKS (iss/aud/exp/email).
+  // With Zen Pro enabled and neither configured, RTDN fails
+  // closed (401) instead of trusting anonymous POSTs. With the
+  // flag off nothing is acted on, so ack as before.
   app.post('/api/play/rtdn', rtdnLimiter, async (req, res) => {
     try {
+      if (!zenProEnabled() || !process.env.PLAY_STORE_KEY_JSON) {
+        return res.status(204).end();
+      }
+      if (!(await rtdnAuthenticated(req))) {
+        return res.status(401).json({ error: 'Unauthorized.' });
+      }
       const data = req.body?.message?.data;
-      if (!data) return res.status(204).end();
+      if (!data || String(data).length > 65536) return res.status(204).end();
       const event = JSON.parse(Buffer.from(data, 'base64').toString('utf8'));
+      if (event.packageName && event.packageName !== PACKAGE) {
+        return res.status(204).end(); // not our app: ack + ignore
+      }
+      if (!event.packageName) return res.status(204).end();
       const token = event.subscriptionNotification?.purchaseToken
         || event.voidedPurchaseNotification?.purchaseToken;
-      if (token && zenProEnabled() && process.env.PLAY_STORE_KEY_JSON) {
+      if (token && String(token).length <= 4096) {
         if (event.voidedPurchaseNotification) {
           const store = loadStore();
-          store.revoked[sha(token)] = Date.now();
-          saveStore(store);
+          const th = sha(token);
+          if (store.entitlements[th]) {
+            // Known token: voided/refunded revokes immediately.
+            store.revoked[th] = Date.now();
+            saveStore(store);
+          } else {
+            // Unknown token: never revoke on the notification
+            // alone; re-verify with Play and only act on that.
+            const result = await verifyPurchase(getPublisher, token, null);
+            if (!result.pro) {
+              const fresh = loadStore();
+              fresh.revoked[th] = Date.now();
+              saveStore(fresh);
+            }
+          }
         } else {
           await verifyPurchase(getPublisher, token, null);
         }
@@ -577,11 +736,42 @@ export const KNOWN_SEARCH_ENGINES = {
   ecosia: 'https://www.ecosia.org/search?q=%s',
   startpage: 'https://www.startpage.com/sp/search?query=%s',
 };
+// M10: agent/chat navigation must not be steered at LAN,
+// loopback, link-local (cloud metadata) or reserved hosts by
+// prompt injection. Public http/https only, no credentials.
+export function isPrivateOrReservedHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/\.$/, '')
+    .replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost')
+      || host.endsWith('.local') || host.endsWith('.internal')
+      || host.endsWith('.home.arpa') || !host.includes('.') && !host.includes(':')) {
+    return true;
+  }
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return a === 0 || a === 10 || a === 127 || a >= 224
+      || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)
+      || (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19))
+      || (a === 198 && b === 51) || (a === 203 && b === 0);
+  }
+  if (host.includes(':')) { // IPv6 literal
+    const h = host;
+    return h === '::' || h === '::1' || h.startsWith('fe8') || h.startsWith('fe9')
+      || h.startsWith('fea') || h.startsWith('feb') || h.startsWith('fc')
+      || h.startsWith('fd') || h.startsWith('ff') || h.startsWith('2001:db8')
+      || h.startsWith('::ffff:127.') || h.startsWith('::ffff:10.')
+      || h.startsWith('::ffff:192.168.') || h.startsWith('::ffff:169.254.');
+  }
+  return false;
+}
 export function isSafeHttpUrl(value) {
   try {
     const parsed = new URL(String(value || ''));
     return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
-      && !parsed.username && !parsed.password;
+      && !parsed.username && !parsed.password
+      && !isPrivateOrReservedHost(parsed.hostname);
   } catch (_) { return false; }
 }
 // Custom search template (audit Z3): https only, exactly one %s,
@@ -596,8 +786,7 @@ export function validateSearchTemplate(value) {
   try { parsed = new URL(template.replace('%s', 'QUERY')); } catch (_) { return null; }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
   const host = parsed.hostname.toLowerCase();
-  if (!host.includes('.') || host === 'localhost' || host.endsWith('.local')) return null;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) return null;
+  if (isPrivateOrReservedHost(host) || host.includes(':')) return null;
   return template;
 }
 export function escapeHtml(value) {

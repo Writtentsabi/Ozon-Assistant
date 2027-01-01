@@ -30,7 +30,21 @@ const app = express();
 // Zen server feature level; keep in step with the app release
 // whose features OXYZEN_FEATURES describes (audit 2026-12-31).
 const SERVER_VERSION = '3.7.0';
-app.set('trust proxy', 1);
+app.disable('x-powered-by');
+// L3: Render sits behind one proxy hop; make it explicit/env-
+// tunable so rate-limit IPs are not spoofable in other topologies.
+app.set('trust proxy', process.env.TRUST_PROXY === undefined
+  ? 1 : (Number.isNaN(Number(process.env.TRUST_PROXY))
+    ? process.env.TRUST_PROXY : Number(process.env.TRUST_PROXY)));
+// L1: security headers (no helmet dependency needed for these).
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Referrer-Policy', 'no-referrer');
+  res.set('X-Frame-Options', 'SAMEORIGIN');
+  res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
 const PORT = process.env.PORT || 3000;
 const CHAT_MODEL = process.env.CHAT_MODEL || "gemini-2.5-flash";
 const IMAGE_MODEL = process.env.IMAGE_MODEL || "gemini-2.5-flash-image";
@@ -52,9 +66,12 @@ const ai = new GoogleGenAI( {
 // --- JSON FILE PERSISTENT HISTORY SETUP ---
 // Sessions are bound to the install that created them (the app
 // sends X-Zen-Install on /api/chat): a bound session can only be
-// read/continued/titled by the same install (audit Z5). Legacy
-// unbound sessions stay readable until their next chat message
-// binds them, so existing installs are not locked out. The app
+// read/continued/titled by the same install (audit Z5). M3:
+// legacy UNBOUND sessions are no longer readable/continuable by
+// whoever knows the id (and cannot be claimed by the first
+// caller); they read as not-found and chat starts fresh - the
+// app keeps its local copies. ZEN_ALLOW_LEGACY_UNBOUND_SESSIONS=
+// true restores the old behaviour for a staged migration. The app
 // should also send ZenPro headers on history/title/TTS calls;
 // until it does, bound-session history loads return 404 and the
 // app falls back to its local chat copies.
@@ -69,6 +86,10 @@ const requestInstallHash = (req) => {
   const install = String(req.get?.('x-zen-install') || '');
   return install ? sha256Hex(install) : '';
 };
+// Owner key for a new session: install hash, else IP hash so a
+// header-less client still gets a bound (not claimable) session.
+const requestOwnerHash = (req) => requestInstallHash(req)
+  || `ip:${sha256Hex(req.ip || 'anon')}`;
 
 // Chat history lives in the shared persistent store
 // (zen-store.js): Postgres when DATABASE_URL is configured,
@@ -88,10 +109,19 @@ const saveHistoryToFile = (historyObj) => {
 		// Prune: TTL + session cap (oldest first) so the stored
 		// document stays bounded.
 		const now = Date.now();
+		// M3: per-owner cap first (one install cannot evict
+		// everyone else's history), then the global cap.
+		const perOwner = new Map();
 		const entries = Object.entries(historyObj)
 			.filter(([id, entry]) => isValidSessionId(id)
 				&& !(entry && entry.updatedAt && now - entry.updatedAt > HISTORY_TTL_MS))
 			.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+			.filter(([, entry]) => {
+				const owner = entry?.owner || 'legacy';
+				const count = (perOwner.get(owner) || 0) + 1;
+				perOwner.set(owner, count);
+				return count <= 20;
+			})
 			.slice(0, HISTORY_MAX_SESSIONS);
 		const pruned = Object.fromEntries(entries);
 		for (const id of Object.keys(historyObj)) {
@@ -122,7 +152,8 @@ const normalizeSessionEntry = (entry) => {
 // no header) is treated as "not found", never as an oracle.
 const sessionAccessible = (entry, req) => {
   const owner = normalizeSessionEntry(entry).owner;
-  return !owner || owner === requestInstallHash(req);
+  if (!owner) return process.env.ZEN_ALLOW_LEGACY_UNBOUND_SESSIONS === 'true';
+  return owner === requestInstallHash(req) || owner === requestOwnerHash(req);
 };
 
 // --- RATE LIMITING ---
@@ -172,8 +203,19 @@ function getAndroidPublisherClient() {
 // Audit Z1: the JSON body parser MUST run before the Zen Pro
 // routes register, or entitlement verify / RTDN / owner-by-body
 // see req.body === undefined and silently never work.
+// L2: per-route body caps instead of a global 10mb (webhooks /
+// RTDN / entitlement never need megabytes). Raw body is kept
+// only for the GitHub webhook HMAC check (H1).
+app.use('/api/chat', express.json({ limit: '10mb' })); // base64 images
+app.use('/api/agent/step', express.json({ limit: '2mb' }));
+app.use('/api/summarize', express.json({ limit: '256kb' }));
+app.use('/api/entitlement/store-import', express.json({ limit: '16mb' }));
+app.use('/api/telegram', express.json({ limit: '1mb' }));
 app.use(express.json({
-	limit: '10mb'
+	limit: '512kb',
+	verify: (req, res, buf) => {
+		if (req.path === '/api/github-webhook') req.rawBody = buf;
+	}
 }));
 app.use((err, req, res, next) => {
 	if (err && (err.type === 'entity.parse.failed' || err.type === 'entity.too.large')) {
@@ -184,20 +226,26 @@ app.use((err, req, res, next) => {
 });
 registerZenProRoutes(app, getAndroidPublisherClient);
 
+let releaseNotesCache = { at: 0, data: null };
 async function fetchLatestReleaseNotes() {
+	// M2/M9: 10-minute cache so /release + the endpoint cannot
+	// burn Play API quota / open an edit per call.
+	if (releaseNotesCache.data && Date.now() - releaseNotesCache.at < 10 * 60 * 1000) {
+		return releaseNotesCache.data;
+	}
 	const packageName = process.env.PACKAGE_NAME || 'oxy.ozon.browser';
 	const androidpublisher = getAndroidPublisherClient();
-
-	const editRes = await androidpublisher.edits.insert({
-		packageName
-	});
-	const editId = editRes.data.id;
+	let editId = null;
+	try {
+	const editRes = await androidpublisher.edits.insert(
+		{ packageName }, { timeout: 10000 });
+	editId = editRes.data.id;
 
 	const tracksRes = await androidpublisher.edits.tracks.get({
 		packageName,
 		editId,
 		track: 'production',
-	});
+	}, { timeout: 10000 });
 
 	const releases = tracksRes.data.releases;
 	if (!releases || releases.length === 0) {
@@ -207,7 +255,7 @@ async function fetchLatestReleaseNotes() {
 		};
 	}
 
-	let highestRelease = null;
+	let highestRelease = null; // (inside edits try/finally below)
 	let maxVersionCode = -1;
 
 	for (const release of releases) {
@@ -243,13 +291,24 @@ async function fetchLatestReleaseNotes() {
 
 	const notesText = selectedNote ? selectedNote.text: 'There are no release notes available.';
 
-	return {
+	const result = {
 		success: true,
 		versionName,
 		notes: notesText,
 		status: highestRelease.status,
 		versionCode: maxVersionCode
 	};
+	releaseNotesCache = { at: Date.now(), data: result };
+	return result;
+	} finally {
+		if (editId) {
+			try {
+				await androidpublisher.edits.delete({ packageName, editId }, { timeout: 10000 });
+			} catch (e) {
+				console.warn('[play] release-notes edit cleanup failed:', e.message);
+			}
+		}
+	}
 }
 
 // YOUTUBE TRANSCRIPT CLIENT (Innertube)
@@ -257,7 +316,7 @@ let youtubeClient = null;
 
 async function getYouTubeClient() {
 	if (!youtubeClient) {
-		youtubeClient = await Innertube.create();
+		youtubeClient = await withTimeout(Innertube.create(), 15000);
 	}
 	return youtubeClient;
 }
@@ -325,7 +384,7 @@ async function getYouTubeContext(promptText) {
 	try {
 		console.log("Fetching YouTube metadata/transcript via Innertube for video:", video.id);
 		const youtube = await getYouTubeClient();
-		const info = await youtube.getInfo(video.id);
+		const info = await withTimeout(youtube.getInfo(video.id), 20000);
 		const basic = info?.basic_info || {};
 		context.title = basic.title || null;
 		context.author = basic.author || null;
@@ -336,9 +395,9 @@ async function getYouTubeContext(promptText) {
 		context.metadataAvailable = Boolean(context.title || context.author);
 
 		try {
-			const transcriptData = await info.getTranscript();
+			const transcriptData = await withTimeout(info.getTranscript(), 20000);
 			const segments = transcriptData?.transcript?.content?.body?.initial_segments || [];
-			const lines = segments
+			const lines = segments.slice(0, 5000)
 				.map(segment => {
 					const text = String(segment.snippet?.text || '').replace(/\s+/g, ' ').trim();
 					if (!text) return '';
@@ -439,7 +498,7 @@ const safety = [{
 		threshold: "BLOCK_ONLY_HIGH"
 	}];
 
-app.use(express.static('public'));
+app.use(express.static('public', { dotfiles: 'deny', index: false, maxAge: '1h' }));
 
 
 const OXYZEN_FEATURES = `OxyZen Browser current features (2.4-3.7) - use for help/how-to answers, generic examples only:
@@ -535,7 +594,7 @@ async function generateSessionTitle(promptText, modelText) {
 }
 
 // OXYZEN BROWSER & GOOGLE PLAY ENDPOINTS
-app.get('/api/play-store/release-notes', endpointLimiter(10), async (req, res) => {
+app.get('/api/play-store/release-notes', endpointLimiter(10), zenProGate('releaseNotes'), async (req, res) => {
 	try {
 		const releaseData = await fetchLatestReleaseNotes();
 		if (!releaseData.success) {
@@ -574,7 +633,7 @@ app.get('/api/chat/history/:sessionId', endpointLimiter(30), (req, res) => {
 // {sessionId, force}; response {title, titleLocked}. The app
 // treats "NO_TITLE" as "nothing to set". Same install binding
 // as history; the app should send ZenPro headers here too.
-app.post('/api/chat/title', endpointLimiter(20), async (req, res) => {
+app.post('/api/chat/title', endpointLimiter(20), zenProGate('title'), async (req, res) => {
 	const sessionId = String(req.body?.sessionId || '');
 	if (!isValidSessionId(sessionId)) {
 		return res.status(400).json({ error: "Invalid sessionId" });
@@ -625,20 +684,52 @@ function connectorClean(value, maxLength) {
   return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
 }
 
+// M9: read a response body with a hard byte cap (streaming, so
+// a hostile/huge upstream cannot balloon the 512MB instance).
+async function readBodyCapped(upstream, maxBytes = 1024 * 1024) {
+  const declared = Number(upstream.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error('Upstream response too large');
+  }
+  if (!upstream.body?.getReader) {
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (buf.length > maxBytes) throw new Error('Upstream response too large');
+    return buf;
+  }
+  const reader = upstream.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch (_) { }
+      throw new Error('Upstream response too large');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+}
+async function fetchJsonCapped(url, options = {}, maxBytes = 1024 * 1024) {
+  const upstream = await fetch(url, {
+    ...options,
+    signal: options.signal || AbortSignal.timeout(10000),
+  });
+  if (!upstream.ok) throw new Error(`Upstream ${upstream.status}`);
+  return JSON.parse((await readBodyCapped(upstream, maxBytes)).toString('utf8'));
+}
+
 async function connectorFetchJson(url, cacheKey, ttlMs, extraHeaders) {
   if (connectorCache.size > 500) connectorCache.clear();
   if (cacheKey) {
     const hit = connectorCache.get(cacheKey);
     if (hit && Date.now() - hit.at < ttlMs) return hit.data;
   }
-  const upstream = await fetch(url, {
+  const data = await fetchJsonCapped(url, {
     headers: { 'User-Agent': CONNECTOR_UA, 'Accept': 'application/json', ...(extraHeaders || {}) },
     signal: AbortSignal.timeout(8000)
   });
-  if (!upstream.ok) {
-    throw new Error(`Upstream ${upstream.status}`);
-  }
-  const data = await upstream.json();
   if (cacheKey) connectorCache.set(cacheKey, { at: Date.now(), data });
   return data;
 }
@@ -687,7 +778,7 @@ async function nominatimReverse(lat, lon) {
           signal: AbortSignal.timeout(8000) });
       if (upstream.status === 404) continue;
       if (!upstream.ok) throw new Error(`Upstream ${upstream.status}`);
-      data = await upstream.json();
+      data = JSON.parse((await readBodyCapped(upstream)).toString('utf8'));
       connectorCache.set(cacheKey, { at: Date.now(), data });
     }
     if (data && !data.error && (data.display_name || data.name)) {
@@ -730,7 +821,10 @@ const CONNECTORS = {
     async run(action, p) {
       const owner = connectorClean(p.owner, 80);
       const repo = connectorClean(p.repo, 120);
-      const validName = /^[A-Za-z0-9_.-]+$/;
+      // M8: reject '.'/'..' (fetch would normalize the path and
+      // send our Authorization header to a different API route).
+      const validOwner = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
+      const validRepo = /^[A-Za-z0-9_.-]+$/;
       if (action === 'search_repos') {
         const q = connectorClean(p.q, 200);
         if (!q) throw new Error('Missing q');
@@ -746,13 +840,18 @@ const CONNECTORS = {
           }))
         };
       }
-      if (!validName.test(owner) || !validName.test(repo)) throw new Error('Invalid owner/repo');
+      if (!validOwner.test(owner) || !validRepo.test(repo)
+          || repo === '.' || repo === '..' || repo.includes('..')) {
+        throw new Error('Invalid owner/repo');
+      }
+      const encOwner = encodeURIComponent(owner);
+      const encRepo = encodeURIComponent(repo);
       if (action === 'releases') {
         const data = await connectorFetchJson(
-          `https://api.github.com/repos/${owner}/${repo}/releases?per_page=5`,
+          `https://api.github.com/repos/${encOwner}/${encRepo}/releases?per_page=5`,
           `gh:rel:${owner}/${repo}`.toLowerCase(), 5 * 60 * 1000, githubHeaders());
         return {
-          source: `https://github.com/${owner}/${repo}/releases`,
+          source: `https://github.com/${encOwner}/${encRepo}/releases`,
           data: (Array.isArray(data) ? data : []).slice(0, 5).map(r => ({
             tag: r.tag_name, name: connectorClean(r.name || '', 200),
             prerelease: r.prerelease === true, publishedAt: r.published_at,
@@ -762,7 +861,7 @@ const CONNECTORS = {
         };
       }
       const data = await connectorFetchJson(
-        `https://api.github.com/repos/${owner}/${repo}`,
+        `https://api.github.com/repos/${encOwner}/${encRepo}`,
         `gh:repo:${owner}/${repo}`.toLowerCase(), 5 * 60 * 1000, githubHeaders());
       return {
         source: data.html_url,
@@ -1311,8 +1410,23 @@ const validateChatBody = (req, res, next) => {
 	if (images !== undefined && !Array.isArray(images)) {
 		return res.status(400).json({ error: "Invalid images." });
 	}
-	if (Array.isArray(images) && images.some((img) => typeof img !== 'string' || img.length > 8 * 1024 * 1024)) {
-		return res.status(413).json({ error: "Image too large." });
+	if (Array.isArray(images) && images.length > MAX_IMAGES_PER_REQUEST) {
+		return res.status(400).json({ error: "Too many images." });
+	}
+	if (Array.isArray(images) && images.some((img) => typeof img !== 'string'
+			|| img.length > 8 * 1024 * 1024
+			|| !/^[A-Za-z0-9+/=\s]+$/.test(img))) {
+		return res.status(413).json({ error: "Image too large or invalid." });
+	}
+	// L8: mimeType/aspectRatio allowlists (never forwarded raw).
+	const { mimeType, aspectRatio } = req.body || {};
+	if (mimeType !== undefined && !['image/jpeg', 'image/png', 'image/webp',
+			'image/gif', 'image/heic', 'image/heif'].includes(mimeType)) {
+		return res.status(400).json({ error: "Unsupported image type." });
+	}
+	if (aspectRatio !== undefined && !['1:1', '3:4', '4:3', '9:16', '16:9',
+			'3:2', '2:3', '4:5', '5:4', '21:9'].includes(aspectRatio)) {
+		return res.status(400).json({ error: "Unsupported aspect ratio." });
 	}
 	if (sessionId !== undefined && sessionId !== '' && !isValidSessionId(String(sessionId))) {
 		return res.status(400).json({ error: "Invalid sessionId." });
@@ -1409,6 +1523,8 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 		}
 
 		if (decision === "IMAGE") {
+			// M2: image generation has its own (stricter) bucket.
+			if (!swapQuotaKind(req, 'image', res)) return;
 			const contextChat = ai.chats.create({
 				model: ROUTER_MODEL,
 				history: safeHistory,
@@ -1475,9 +1591,9 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 				token: 0
 			});
 		} else if (decision === "CONNECTOR" && !(images && images.length)) {
+			if (!swapQuotaKind(req, 'connector', res)) return;
 			try {
 				const connectorAnswer = await handleConnectorChat(prompt, deviceLocation);
-				swapQuotaKind(req, 'connector');
 				return res.json({
 					text: connectorAnswer.text,
 					function: "CONNECTOR",
@@ -1488,6 +1604,7 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 				});
 			} catch (connectorError) {
 				console.error('Connector chat error:', connectorError.message);
+				swapQuotaKind(req, 'message');
 				decision = "TEXT";
 				// fall through to the normal text answer below, with an
 				// honesty guard so a failed connector never becomes an
@@ -1711,7 +1828,7 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 		allHistories[currentSession] = {
 			title: sessionTitle,
 			messages: currentEntry.messages,
-			owner: currentEntry.owner || requestInstallHash(req),
+			owner: currentEntry.owner || requestOwnerHash(req),
 			updatedAt: Date.now()
 		};
 		saveHistoryToFile(allHistories);
@@ -1739,9 +1856,26 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 		res.setHeader('Connection', 'keep-alive');
 
 		let fullText = '';
-
-		for await (const chunk of responseStream) {
-			const chunkText = chunk.text || '';
+		// M9: overall stream deadline + output cap + client
+		// disconnect stops consuming the upstream stream.
+		const streamDeadline = Date.now() + CHAT_TIMEOUT_MS;
+		const iterator = responseStream[Symbol.asyncIterator]();
+		for (;;) {
+			const remaining = streamDeadline - Date.now();
+			if (remaining <= 0 || fullText.length > 100000 || req.destroyed) {
+				try { await iterator.return?.(); } catch (_) { }
+				break;
+			}
+			const next = await Promise.race([
+				iterator.next(),
+				new Promise((resolve) => setTimeout(
+					() => resolve({ done: true, timeout: true }), remaining)),
+			]);
+			if (next.done) {
+				if (next.timeout) { try { await iterator.return?.(); } catch (_) { } }
+				break;
+			}
+			const chunkText = next.value.text || '';
 			fullText += chunkText;
 			res.write(`data: ${JSON.stringify({
 				text: chunkText
@@ -1807,7 +1941,7 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 }
 
 } catch (globalError) {
-	console.error("AI Main Endpoint Error, attempting OpenRouter Fallback Chain:", globalError);
+	console.error("AI Main Endpoint Error, attempting OpenRouter Fallback Chain:", globalError?.message || "unknown");
 
 	if (res.headersSent) {
 		console.error("Headers already sent, writing SSE error payload.");
@@ -1853,7 +1987,7 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 			signal: AbortSignal.timeout(10000)
 		});
 
-	const routerData = await routerResponse.json();
+	const routerData = JSON.parse((await readBodyCapped(routerResponse, 2*1024*1024)).toString('utf8'));
 	let decision = "TEXT";
 	try {
 		const contentParsed = JSON.parse(routerData.choices?.[0]?.message?.content || "{}");
@@ -1910,7 +2044,7 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 			signal: AbortSignal.timeout(10000)
 		});
 
-	const detailsData = await detailsResponse.json();
+	const detailsData = JSON.parse((await readBodyCapped(detailsResponse, 2*1024*1024)).toString('utf8'));
 	const parsed = JSON.parse(detailsData.choices?.[0]?.message?.content || "{}");
 
 	const uiResponse = buildUiActionResponse(decision, parsed, prompt);
@@ -1944,10 +2078,10 @@ const openRouterResponse = await fetch("https://openrouter.ai/api/v1/chat/comple
 	signal: AbortSignal.timeout(12000)
 });
 
-const openRouterData = await openRouterResponse.json();
+const openRouterData = JSON.parse((await readBodyCapped(openRouterResponse, 2*1024*1024)).toString('utf8'));
 
 if (!openRouterResponse.ok) {
-throw new Error(`OpenRouter API error: ${openRouterResponse.status} - ${JSON.stringify(openRouterData)}`);
+throw new Error(`OpenRouter API error: ${openRouterResponse.status}`); // L5: no upstream body in logs
 }
 
 const fallbackText = openRouterData.choices?.[0]?.message?.content || "No response content";
@@ -1960,7 +2094,7 @@ fallbackUsed: true,
 });
 
 } catch (openRouterErr) {
-console.error("OpenRouter Fallback Chain Error:", openRouterErr);
+console.error("OpenRouter Fallback Chain Error:", openRouterErr?.message || "unknown");
 return res.status(500).json({
 error: "AI services unavailable."
 });
@@ -2263,7 +2397,7 @@ async function proxyJson(cacheKey, ttlMs, upstreamUrl) {
   const hit = proxyCache.get(cacheKey);
   if (hit && Date.now() - hit.at < ttlMs) return hit;
   const upstream = await fetch(upstreamUrl, { signal: AbortSignal.timeout(10000) });
-  const body = await upstream.text();
+  const body = (await readBodyCapped(upstream)).toString('utf8');
   const entry = { at: Date.now(), status: upstream.status, body };
   if (upstream.ok) proxyCache.set(cacheKey, entry);
   return entry;
@@ -2278,7 +2412,7 @@ app.use(['/api/weather', '/api/news', '/api/features'], (req, res, next) => {
   return next();
 });
 
-app.get('/api/weather', proxyLimiter, async (req, res) => {
+app.get('/api/weather', proxyLimiter, zenProGate('weather'), async (req, res) => {
   const key = process.env.OPENWEATHER_API_KEY;
   if (!key) return res.status(503).json({ error: 'Weather proxy not configured.' });
   const lat = Number(req.query.lat);
@@ -2297,7 +2431,7 @@ app.get('/api/weather', proxyLimiter, async (req, res) => {
   }
 });
 
-app.get('/api/news', proxyLimiter, async (req, res) => {
+app.get('/api/news', proxyLimiter, zenProGate('news'), async (req, res) => {
   const key = process.env.NEWSDATA_API_KEY;
   if (!key) return res.status(503).json({ error: 'News proxy not configured.' });
   const params = new URLSearchParams({ apikey: key });
@@ -2446,14 +2580,14 @@ app.post('/api/agent/step', endpointLimiter(60), (req, res, next) => {
     }
     return res.json(validated);
   } catch (error) {
-    console.error('Zen Agent endpoint error:', error);
+    console.error('Zen Agent endpoint error:', error?.message || 'unknown');
     return res.status(502).json({
       error: 'Ο Zen Agent δεν είναι διαθέσιμος αυτή τη στιγμή.'
     });
   }
 });
 
-app.post('/api/quiz', endpointLimiter(10), async (req, res) => {
+app.post('/api/quiz', endpointLimiter(10), zenProGate('quiz'), async (req, res) => {
 const prompt = String(req.body?.prompt || '').trim().slice(0, 500);
 if (!prompt) {
 return res.status(400).json({ error: "Missing topic." });
@@ -2509,13 +2643,72 @@ error: "Failed to generate quiz."
 }
 });
 
-app.get('/api/wakeup', (req, res) => res.status(200).json({
+app.get('/api/wakeup', endpointLimiter(60), (req, res) => res.status(200).json({
 status: "online", sortVersion: 4
 }));
 
 // TELEGRAM BOT (grammY WEBHOOK SETUP)
 const telegramToken = process.env.TELEGRAM_BOT_TOKEN;
 const TARGET_GROUP_ID = process.env.TELEGRAM_TARGET_GROUP_ID;
+
+// H2 Telegram access control (env-based; owner group preserved):
+//  TELEGRAM_OWNER_USER_ID / TELEGRAM_ADMIN_USER_IDS: user ids
+//    allowed dangerous commands anywhere + exempt from quotas.
+//  TELEGRAM_ALLOWED_USER_IDS: if set, DMs only from these users
+//    (plus admins). Unset: DMs allowed but rate/quota limited.
+//  TELEGRAM_ALLOWED_CHAT_IDS: extra groups besides the target
+//    group where AI chat may answer. Other groups: silent.
+//  TELEGRAM_ALLOWED_CHANNEL_IDS: channels whose posts may be
+//    forwarded to the target group. Unset: none (default deny).
+// Dangerous commands (/pin /unpin /release /sort, callbacks)
+// require a group admin or an env admin - never anyone.
+const envIdSet = (name) => new Set(String(process.env[name] || '')
+  .split(',').map((v) => v.trim()).filter(Boolean));
+const telegramAdminIds = () => new Set([
+  ...envIdSet('TELEGRAM_ADMIN_USER_IDS'),
+  ...envIdSet('TELEGRAM_OWNER_USER_IDS'),
+  ...(process.env.TELEGRAM_OWNER_USER_ID
+    ? [String(process.env.TELEGRAM_OWNER_USER_ID).trim()] : []),
+]);
+const isTelegramEnvAdmin = (userId) => telegramAdminIds().has(String(userId));
+async function isTelegramAdmin(ctx) {
+  if (isTelegramEnvAdmin(ctx.from?.id)) return true;
+  if (!ctx.chat || ctx.chat.type === 'private') return false;
+  try {
+    const member = await ctx.api.getChatMember(ctx.chat.id, ctx.from.id);
+    return member.status === 'creator' || member.status === 'administrator';
+  } catch (_) { return false; }
+}
+const telegramUsage = new Map(); // userId -> counters
+function telegramQuotaAllows(ctx, { youtube = false } = {}) {
+  if (isTelegramEnvAdmin(ctx.from?.id)) return true;
+  const isPrivate = ctx.chat?.type === 'private';
+  const hourlyLimit = Number(process.env[isPrivate
+    ? 'TELEGRAM_DM_HOURLY_LIMIT' : 'TELEGRAM_GROUP_HOURLY_LIMIT']
+    || (isPrivate ? 5 : 20));
+  const dailyLimit = Number(process.env[isPrivate
+    ? 'TELEGRAM_DM_DAILY_LIMIT' : 'TELEGRAM_GROUP_DAILY_LIMIT']
+    || (isPrivate ? 20 : 60));
+  const youtubeDailyLimit = Number(process.env.TELEGRAM_YOUTUBE_DAILY_LIMIT || 3);
+  const now = Date.now();
+  const key = String(ctx.from?.id || ctx.chat?.id || 'anon');
+  let entry = telegramUsage.get(key);
+  if (!entry) {
+    entry = { hourStart: now, hour: 0, dayStart: now, day: 0, youtubeDay: 0 };
+    telegramUsage.set(key, entry);
+    if (telegramUsage.size > 5000) telegramUsage.clear();
+  }
+  if (now - entry.hourStart >= 3600 * 1000) { entry.hourStart = now; entry.hour = 0; }
+  if (now - entry.dayStart >= 24 * 3600 * 1000) {
+    entry.dayStart = now; entry.day = 0; entry.youtubeDay = 0;
+  }
+  if (entry.hour >= hourlyLimit || entry.day >= dailyLimit) return false;
+  if (youtube && entry.youtubeDay >= youtubeDailyLimit) return false;
+  entry.hour += 1; entry.day += 1;
+  if (youtube) entry.youtubeDay += 1;
+  return true;
+}
+const telegramReleaseCooldown = new Map(); // chatId -> lastAt
 
 // Forum topic ids of the Oz0nBr0ws3r group, confirmed by the owner from
 // message links (https://t.me/Oz0nBr0ws3r/<topic_id>/<message_id>):
@@ -2659,6 +2852,15 @@ const bot = new Bot(telegramToken);
 
 bot.on('callback_query:data', async (ctx) => {
 const data = ctx.callbackQuery.data;
+// H2: only an admin of the chat the button lives in (or an env
+// admin) may approve kick/ban/delete, and only for that chat.
+const callbackChatId = ctx.callbackQuery.message?.chat?.id;
+if (!callbackChatId
+    || !(isTelegramEnvAdmin(ctx.from?.id)
+      || await isTelegramAdmin({ api: ctx.api, from: ctx.from, chat: ctx.callbackQuery.message.chat }))) {
+await ctx.answerCallbackQuery({ text: "Admins only." }).catch(() => {});
+return;
+}
 
 if (data.startsWith('approve_') || data.startsWith('reject_')) {
 const [action,
@@ -2668,6 +2870,11 @@ userIdStr,
 messageIdStr] = data.split('_');
 const targetUserId = parseInt(userIdStr);
 const targetMessageId = parseInt(messageIdStr);
+if (String(chatId) !== String(callbackChatId)
+    || !Number.isFinite(targetUserId) || !Number.isFinite(targetMessageId)) {
+await ctx.answerCallbackQuery({ text: "Invalid action." }).catch(() => {});
+return;
+}
 
 if (action === 'reject') {
 await ctx.editMessageText("❌ Action rejected by admin.");
@@ -2694,7 +2901,7 @@ await ctx.answerCallbackQuery({
 text: "Action executed!"
 });
 } catch (err) {
-console.error("Error executing approved action:", err);
+console.error("Error executing approved action:", err?.message || "unknown");
 await ctx.editMessageText("⚠️ Failed to execute action (insufficient permissions).");
 }
 }
@@ -2704,8 +2911,10 @@ await ctx.editMessageText("⚠️ Failed to execute action (insufficient permiss
 bot.on('channel_post',
 async (ctx) => {
 const channelPost = ctx.channelPost;
-const postText = channelPost?.text || channelPost?.caption || "";
+const postText = (channelPost?.text || channelPost?.caption || "").slice(0, 4000);
 
+// H2: forward only from explicitly allow-listed channels.
+if (!envIdSet('TELEGRAM_ALLOWED_CHANNEL_IDS').has(String(channelPost?.chat?.id))) return;
 if (!postText || !TARGET_GROUP_ID) return;
 
 try {
@@ -2748,7 +2957,7 @@ message_thread_id: targetThreadId
 }
 );
 } catch (err) {
-console.error("Error forwarding channel post to topic:", err);
+console.error("Error forwarding channel post to topic:", err?.message || "unknown");
 }
 });
 
@@ -2789,7 +2998,8 @@ try {
 // strong shapes Zen itself posts are auto-sorted, never conversation.
 if (TARGET_GROUP_ID && String(chatId) === String(TARGET_GROUP_ID)
 && userPrompt && !userPrompt.startsWith('/')
-&& isReleaseAnnouncementText(userPrompt)) {
+&& isReleaseAnnouncementText(userPrompt)
+&& (ctx.from?.id === ctx.me.id || await isTelegramAdmin(ctx))) {
 const kind = classifyReleaseText(userPrompt);
 const targetTopicId = topicIdForReleaseKind(kind, loadUpdateState());
 if (targetTopicId && Number(threadId) !== Number(targetTopicId)) {
@@ -2833,10 +3043,10 @@ if (isPrivateChat || !TARGET_GROUP_ID || String(chatId) !== String(TARGET_GROUP_
 await ctx.reply('Το /sort τρέχει μόνο μέσα στο group.', topicReplyOpts);
 return;
 }
-let isAdmin = false;
+let isAdmin = isTelegramEnvAdmin(ctx.from.id);
 try {
 const member = await ctx.api.getChatMember(chatId, ctx.from.id);
-isAdmin = member.status === 'creator' || member.status === 'administrator';
+isAdmin = isAdmin || member.status === 'creator' || member.status === 'administrator';
 } catch {}
 if (!isAdmin) {
 await ctx.reply('Μόνο διαχειριστές μπορούν να σταματήσουν το /sort.', topicReplyOpts);
@@ -2857,10 +3067,10 @@ if (isPrivateChat || !TARGET_GROUP_ID || String(chatId) !== String(TARGET_GROUP_
 await ctx.reply('Το /sort τρέχει μόνο μέσα στο group.', topicReplyOpts);
 return;
 }
-let isAdmin = false;
+let isAdmin = isTelegramEnvAdmin(ctx.from.id);
 try {
 const member = await ctx.api.getChatMember(chatId, ctx.from.id);
-isAdmin = member.status === 'creator' || member.status === 'administrator';
+isAdmin = isAdmin || member.status === 'creator' || member.status === 'administrator';
 } catch {}
 if (!isAdmin) {
 await ctx.reply('Μόνο διαχειριστές μπορούν να τρέξουν το /sort.', topicReplyOpts);
@@ -2974,15 +3184,19 @@ return;
 // /sort as a reply to any older misplaced release message:
 // same copy+delete move, for history the auto-sorter never saw.
 if (/^\/(sortreleases|sort)(@\w+)?\b/.test(userPrompt)) {
+if (isPrivateChat && !isTelegramEnvAdmin(ctx.from.id)) {
+await ctx.reply('Μόνο διαχειριστές μπορούν να μεταφέρουν μηνύματα.', topicReplyOpts);
+return;
+}
 if (!replyToMessage) {
 await ctx.reply('Κάνε reply στο μήνυμα release που είναι σε λάθος topic και γράψε /sort, ή γράψε /sort χωρίς reply για όλα.', topicReplyOpts);
 return;
 }
 if (!isPrivateChat) {
-let isAdmin = false;
+let isAdmin = isTelegramEnvAdmin(ctx.from.id);
 try {
 const member = await ctx.api.getChatMember(chatId, ctx.from.id);
-isAdmin = member.status === 'creator' || member.status === 'administrator';
+isAdmin = isAdmin || member.status === 'creator' || member.status === 'administrator';
 } catch {}
 if (!isAdmin) {
 await ctx.reply('Μόνο διαχειριστές μπορούν να μεταφέρουν μηνύματα.', topicReplyOpts);
@@ -3013,7 +3227,11 @@ await ctx.reply('✅ Αντιγράφηκε στο σωστό topic, αλλά δ
 return;
 }
 
-if (userPrompt.startsWith('/pin')) {
+if (/^\/pin(@\w+)?\b/.test(userPrompt)) {
+if (!(await isTelegramAdmin(ctx))) {
+await ctx.reply('Μόνο διαχειριστές μπορούν να καρφιτσώσουν μηνύματα.', topicReplyOpts);
+return;
+}
 if (replyToMessage) {
 await ctx.api.pinChatMessage(chatId, replyToMessage.message_id);
 await ctx.reply("📌 Message pinned successfully.");
@@ -3023,7 +3241,11 @@ await ctx.reply("⚠ Please reply to the message you want to pin using /pin.");
 return;
 }
 
-if (userPrompt.startsWith('/unpin')) {
+if (/^\/unpin(@\w+)?\b/.test(userPrompt)) {
+if (!(await isTelegramAdmin(ctx))) {
+await ctx.reply('Μόνο διαχειριστές μπορούν να ξεκαρφιτσώσουν μηνύματα.', topicReplyOpts);
+return;
+}
 if (replyToMessage) {
 await ctx.api.unpinChatMessage(chatId, replyToMessage.message_id);
 await ctx.reply("📌 Message unpinned.");
@@ -3034,7 +3256,17 @@ await ctx.reply("📌 All messages unpinned.");
 return;
 }
 
-if (userPrompt.startsWith('/release') || userPrompt.startsWith('/update')) {
+if (/^\/(release|update)(@\w+)?\b/.test(userPrompt)) {
+if (!(await isTelegramAdmin(ctx))) {
+await ctx.reply('Μόνο διαχειριστές μπορούν να ζητήσουν release notes.', topicReplyOpts);
+return;
+}
+const lastReleaseAt = telegramReleaseCooldown.get(String(chatId)) || 0;
+if (Date.now() - lastReleaseAt < 10 * 60 * 1000 && !isTelegramEnvAdmin(ctx.from.id)) {
+await ctx.reply('Τα release notes ζητήθηκαν πρόσφατα· δοκίμασε ξανά σε λίγο.', topicReplyOpts);
+return;
+}
+telegramReleaseCooldown.set(String(chatId), Date.now());
 await ctx.replyWithChatAction('typing');
 try {
 const releaseData = await fetchLatestReleaseNotes();
@@ -3056,7 +3288,7 @@ if (inTargetGroup && Number(threadId) !== TOPIC_MAP.UPDATES) {
 await ctx.reply('🚀 Το έβαλα στο Updates topic.');
 }
 } catch (relErr) {
-console.error("Release fetch error:", relErr);
+console.error("Release fetch error:", relErr?.message || "unknown");
 await ctx.reply("⚠️ Failure getting release notes from Play Store API.");
 }
 return;
@@ -3064,7 +3296,20 @@ return;
 
 if (!isDirectlyAddressed) return;
 
-const cleanPrompt = userPrompt.replace(`@${botUsername}`, '').trim();
+// H2: no free AI in arbitrary groups / (if configured) DMs.
+if (!isPrivateChat && TARGET_GROUP_ID
+    && String(chatId) !== String(TARGET_GROUP_ID)
+    && !envIdSet('TELEGRAM_ALLOWED_CHAT_IDS').has(String(chatId))) return;
+const allowedUsers = envIdSet('TELEGRAM_ALLOWED_USER_IDS');
+if (isPrivateChat && allowedUsers.size
+    && !allowedUsers.has(String(ctx.from?.id))
+    && !isTelegramEnvAdmin(ctx.from?.id)) return;
+if (!telegramQuotaAllows(ctx, { youtube: Boolean(extractYouTubeVideo(userPrompt)) })) {
+await ctx.reply('Έφτασες το όριο μηνυμάτων για τώρα· δοκίμασε ξανά αργότερα.').catch(() => {});
+return;
+}
+
+const cleanPrompt = userPrompt.replace(`@${botUsername}`, '').trim().slice(0, 4000);
 await ctx.replyWithChatAction('typing');
 
 let imagesPayload = [];
@@ -3072,13 +3317,17 @@ let mimeType = "image/jpeg";
 
 if (photo && photo.length > 0) {
 const highestResPhoto = photo[photo.length - 1];
+if (!highestResPhoto.file_size || highestResPhoto.file_size <= 10 * 1024 * 1024) {
 const fileInfo = await ctx.api.getFile(highestResPhoto.file_id);
+const ext = String(fileInfo.file_path || '').split('.').pop().toLowerCase();
+mimeType = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
+  webp: 'image/webp' }[ext] || 'image/jpeg';
 const fileUrl = `https://api.telegram.org/file/bot${telegramToken}/${fileInfo.file_path}`;
-
-const responseImg = await fetch(fileUrl);
-const arrayBuffer = await responseImg.arrayBuffer();
-const base64Img = Buffer.from(arrayBuffer).toString('base64');
-imagesPayload.push(base64Img);
+const responseImg = await fetch(fileUrl, { signal: AbortSignal.timeout(15000) });
+if (responseImg.ok) {
+imagesPayload.push((await readBodyCapped(responseImg, 10 * 1024 * 1024)).toString('base64'));
+}
+}
 }
 
 const promptForAi = cleanPrompt || userPrompt;
@@ -3165,20 +3414,73 @@ try { saveTelegramChats(); } catch (e) { console.error('[store] telegram save:',
 await ctx.reply(cleanResponse);
 
 } catch (error) {
-console.error("Telegram Bot Error:", error);
+console.error("Telegram Bot Error:", error?.message || "unknown");
 await ctx.reply("⚠️ An error occurred while processing your request.");
 }
 });
 
 bot.catch((err) => console.error("Telegram Bot Error:", err.message));
+// L4: preferred webhook route carries no token in the path;
+// Telegram proves itself with the X-Telegram-Bot-Api-Secret-Token
+// header (set TELEGRAM_WEBHOOK_SECRET and re-register the webhook
+// to /api/telegram/webhook with that secret_token). The legacy
+// token-in-path route stays only until a secret is configured
+// (or with TELEGRAM_ALLOW_TOKEN_PATH=true), so the bot does not
+// break before the owner re-registers it.
+const telegramWebhookSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+if (telegramWebhookSecret) {
+app.use('/api/telegram/webhook',
+webhookCallback(bot, 'express', { secretToken: telegramWebhookSecret }));
+}
+if (!telegramWebhookSecret || process.env.TELEGRAM_ALLOW_TOKEN_PATH === 'true') {
+if (!telegramWebhookSecret) {
+console.warn('[telegram] TELEGRAM_WEBHOOK_SECRET not set: using legacy token-in-path webhook route');
+}
 app.use(`/api/telegram/${telegramToken}`,
-webhookCallback(bot, 'express'));
+webhookCallback(bot, 'express',
+  telegramWebhookSecret ? { secretToken: telegramWebhookSecret } : undefined));
+}
 }
 
-// GITHUB WEBHOOK HANDLER
+// GITHUB WEBHOOK HANDLER (H1: fail-closed HMAC verification).
+// Set GITHUB_WEBHOOK_SECRET on Render AND in the GitHub webhook
+// settings; without it this route refuses everything (the
+// 30-minute poller still posts releases). Optional
+// GITHUB_WEBHOOK_REPOSITORIES=owner/repo,owner/repo allowlist.
+const escapeTelegramMarkdown = (v, max = 500) => String(v ?? '')
+  .slice(0, max).replace(/([_*`\[\]()~>#+=|{}.!\\-])/g, '\\$1');
+const safeGithubUrl = (v) => {
+  try {
+    const u = new URL(String(v || ''));
+    return u.protocol === 'https:' && u.hostname === 'github.com' ? u.toString() : '';
+  } catch (_) { return ''; }
+};
 app.post('/api/github-webhook', async (req, res) => {
+const webhookSecret = (process.env.GITHUB_WEBHOOK_SECRET || '').trim();
+if (!webhookSecret) {
+return res.status(503).send('GitHub webhook not configured.');
+}
+const signature = String(req.headers['x-hub-signature-256'] || '');
+const rawBody = req.rawBody;
+if (!rawBody || !signature.startsWith('sha256=')) {
+return res.status(401).send('Missing webhook signature.');
+}
+const expected = crypto.createHmac('sha256', webhookSecret)
+  .update(rawBody).digest('hex');
+const presented = signature.slice('sha256='.length).toLowerCase();
+if (presented.length !== expected.length
+    || !crypto.timingSafeEqual(Buffer.from(presented), Buffer.from(expected))) {
+return res.status(401).send('Invalid webhook signature.');
+}
 const event = req.headers['x-github-event'];
 const payload = req.body;
+const allowedRepos = String(process.env.GITHUB_WEBHOOK_REPOSITORIES
+  || 'Writtentsabi/OxyZen-Browser,Writtentsabi/OxyZen-Releases')
+  .split(',').map((v) => v.trim()).filter(Boolean);
+if (!payload?.repository?.full_name
+    || !allowedRepos.includes(payload.repository.full_name)) {
+return res.status(403).send('Repository not allowed.');
+}
 
 if (!payload || (!process.env.USER_TELEGRAM_TARGET_GROUP_ID && !process.env.TELEGRAM_TARGET_GROUP_ID)) {
 return res.status(400).send('Missing payload or Telegram target group configuration.');
@@ -3190,25 +3492,27 @@ let category = "UPDATES";
 
 if (event === 'release' && payload.action === 'published') {
 category = payload.release.prerelease ? "PRERELEASES" : "UPDATES";
+const releaseUrl = safeGithubUrl(payload.release.html_url);
 messageText = `🚀 **New Release Published!**\n\n` +
-`• **Version:** ${payload.release.tag_name}\n` +
-`• **Name:** ${payload.release.name || 'N/A'}\n` +
-`• **Repository:** ${payload.repository.name}\n\n` +
-`${payload.release.body || ''}\n\n` +
-`🔗 [View Release](${payload.release.html_url})`;
+`• **Version:** ${escapeTelegramMarkdown(payload.release.tag_name, 100)}\n` +
+`• **Name:** ${escapeTelegramMarkdown(payload.release.name || 'N/A', 200)}\n` +
+`• **Repository:** ${escapeTelegramMarkdown(payload.repository.name, 100)}\n\n` +
+`${escapeTelegramMarkdown(payload.release.body || '', 2000)}\n\n` +
+(releaseUrl ? `🔗 [View Release](${releaseUrl})` : '');
 } else if (event === 'push') {
 // Commits go to the Announcements topic (11, from
 // https://t.me/Oz0nBr0ws3r/11/318).
 category = "ANNOUNCEMENTS";
-const commits = payload.commits || [];
+const commits = Array.isArray(payload.commits) ? payload.commits.slice(0, 20) : [];
 if (commits.length === 0) return res.status(200).send('No commits found.');
 
-const commitMessages = commits.map(c => `• ${c.message} (by _${c.author.name}_)`).join('\n');
+const commitMessages = commits.map(c => `• ${escapeTelegramMarkdown(String(c.message || '').split('\n')[0], 200)} (by _${escapeTelegramMarkdown(c.author?.name || 'unknown', 100)}_)`).join('\n');
+const compareUrl = safeGithubUrl(payload.compare);
 messageText = `🔨 **New Commit(s) Pushed!**\n\n` +
-`• **Repository:** ${payload.repository.name}\n` +
-`• **Branch:** ${payload.ref.replace('refs/heads/', '')}\n\n` +
+`• **Repository:** ${escapeTelegramMarkdown(payload.repository.name, 100)}\n` +
+`• **Branch:** ${escapeTelegramMarkdown(String(payload.ref || '').replace('refs/heads/', ''), 100)}\n\n` +
 `${commitMessages}\n\n` +
-`🔗 [Compare Changes](${payload.compare})`;
+(compareUrl ? `🔗 [Compare Changes](${compareUrl})` : '');
 }
 
 const targetGroup = process.env.TELEGRAM_TARGET_GROUP_ID;
@@ -3252,7 +3556,7 @@ console.log('[updates] webhook', kind, '-> topic', targetThreadId);
 
 return res.status(200).send('Webhook processed successfully.');
 } catch (error) {
-console.error('Error handling GitHub webhook:', error);
+console.error('Error handling GitHub webhook:', error?.message || 'unknown');
 return res.status(500).send('Internal Server Error');
 }
 });
@@ -3265,7 +3569,7 @@ fs.mkdirSync(ttsCacheDir, {
 recursive: true
 });
 } catch (e) {
-console.error("Failed to create TTS cache dir:", e);
+console.error("Failed to create TTS cache dir:", e?.message || "unknown");
 }
 }
 
@@ -3299,15 +3603,13 @@ signal: AbortSignal.timeout(15000)
 });
 
 if (!response.ok) {
-const errText = await response.text().catch(() => '');
-throw new Error(`OpenRouter Fish Audio TTS error (${response.status}): ${errText}`);
+throw new Error(`OpenRouter Fish Audio TTS error (${response.status})`);
+}
+// M9: capped audio download (was unbounded arrayBuffer).
+return readBodyCapped(response, 10 * 1024 * 1024);
 }
 
-const arrayBuffer = await response.arrayBuffer();
-return Buffer.from(arrayBuffer);
-}
-
-app.post('/api/tts', endpointLimiter(20), async (req, res) => {
+app.post('/api/tts', endpointLimiter(20), zenProGate('tts'), async (req, res) => {
 const {
 text
 } = req.body;
@@ -3422,7 +3724,7 @@ async function fetchPlayBetaFromApi() {
 if (!process.env.PLAY_STORE_KEY_JSON) return null;
 const packageName = process.env.PACKAGE_NAME || 'oxy.ozon.browser';
 const androidpublisher = getAndroidPublisherClient();
-const editRes = await androidpublisher.edits.insert({ packageName });
+const editRes = await androidpublisher.edits.insert({ packageName }, { timeout: 10000 });
 const editId = editRes.data.id;
 try {
 const tracksRes = await androidpublisher.edits.tracks.get({
@@ -3430,7 +3732,7 @@ packageName,
 editId,
 // Google Play's open-testing track is named "beta" in the Developer API.
 track: 'beta'
-});
+}, { timeout: 10000 });
 const releases = Array.isArray(tracksRes.data.releases) ? tracksRes.data.releases : [];
 let highestRelease = null;
 let highestVersionCode = -1;
@@ -3456,18 +3758,17 @@ source: 'Play API'
 };
 } finally {
 try {
-await androidpublisher.edits.delete({ packageName, editId });
+await androidpublisher.edits.delete({ packageName, editId }, { timeout: 10000 });
 } catch (e) {
 console.warn('[updates] Play beta temporary edit cleanup failed:', e.message);
 }
 }
 }
 async function fetchPlayBetaFromReleaseMap() {
-const res = await fetch('https://raw.githubusercontent.com/Writtentsabi/OxyZen-Releases/main/releases.json', {
-headers: { 'User-Agent': 'Ozon-Assistant', 'Cache-Control': 'no-cache' }
-});
-if (!res.ok) throw new Error('Release map HTTP ' + res.status);
-const map = await res.json();
+const map = await fetchJsonCapped(
+'https://raw.githubusercontent.com/Writtentsabi/OxyZen-Releases/main/releases.json',
+{ headers: { 'User-Agent': 'Ozon-Assistant', 'Cache-Control': 'no-cache' },
+  signal: AbortSignal.timeout(10000) });
 const beta = Array.isArray(map.lanes) ? map.lanes.find(lane => lane.key === 'beta') : null;
 const versionCode = Number(beta?.code);
 if (!beta?.version || !Number.isFinite(versionCode)) return null;
@@ -3522,9 +3823,10 @@ state.playBetaVersion = beta.version;
 state.playBetaStatus = beta.status;
 }
 async function checkPlayStoreUpdate(state) {
-const res = await fetch('https://play.google.com/store/apps/details?id=oxy.ozon.browser&hl=en', { headers: { 'User-Agent': 'Mozilla/5.0' } });
+const res = await fetch('https://play.google.com/store/apps/details?id=oxy.ozon.browser&hl=en',
+{ headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10000) });
 if (!res.ok) throw new Error('Play HTTP ' + res.status);
-const html = await res.text();
+const html = (await readBodyCapped(res, 2 * 1024 * 1024)).toString('utf8');
 const match = html.match(/\[\[\["([0-9]+\.[0-9]+\.[0-9]+)"\]\]/);
 if (!match) throw new Error('Play version not found');
 const version = match[1];
@@ -3542,10 +3844,19 @@ state.playVersion = version;
 async function checkGitHubReleases(state) {
 const headers = { 'User-Agent': 'Ozon-Assistant', Accept: 'application/vnd.github+json' };
 if (process.env.GITHUB_TOKEN) headers.Authorization = 'Bearer ' + process.env.GITHUB_TOKEN;
-const res = await fetch('https://api.github.com/repos/Writtentsabi/OxyZen-Releases/releases?per_page=5', { headers });
-if (res.status === 404) { console.log('[updates] GitHub releases not found (public OxyZen-Releases)'); return; }
-if (!res.ok) throw new Error('GitHub HTTP ' + res.status);
-const releases = await res.json();
+let releases;
+try {
+releases = await fetchJsonCapped(
+'https://api.github.com/repos/Writtentsabi/OxyZen-Releases/releases?per_page=5',
+{ headers, signal: AbortSignal.timeout(10000) });
+} catch (e) {
+if (String(e.message).includes('404')) {
+console.log('[updates] GitHub releases not found (public OxyZen-Releases)');
+return;
+}
+throw e;
+}
+if (!Array.isArray(releases)) return;
 for (const release of releases.reverse()) {
 if (state.githubReleaseId && release.id > state.githubReleaseId) {
 const kind = release.prerelease ? 'prerelease' : 'release';
