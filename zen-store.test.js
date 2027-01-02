@@ -5,6 +5,7 @@
 // queries zen-store.js issues, including the saved_at guard.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -282,6 +283,29 @@ test('M6/M3: HMAC-signed + encrypted envelope round-trips', async () => {
     assert.deepEqual(doc.reload().revoked, { secretish: 1 });
   } finally {
     delete process.env.ZEN_STORE_HMAC_SECRET;
+    delete process.env.ZEN_STORE_ENCRYPTION_KEY;
+  }
+});
+
+test('audit 203: encrypted envelope is AAD-bound to its document, file is 0o600', async () => {
+  process.env.ZEN_STORE_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+  try {
+    const a = store.defineDoc('doc_a', { file: docFile('doc_a.json') });
+    const b = store.defineDoc('doc_b', { file: docFile('doc_b.json') });
+    a.replace({ secret: 'alpha' });
+    b.replace({ secret: 'beta' });
+    assert.equal(fs.statSync(docFile('doc_a.json')).mode & 0o777, 0o600);
+    // Swap the encrypted envelopes: AAD must reject both.
+    const envA = fs.readFileSync(docFile('doc_a.json'), 'utf8');
+    const envB = fs.readFileSync(docFile('doc_b.json'), 'utf8');
+    fs.writeFileSync(docFile('doc_a.json'), envB);
+    fs.writeFileSync(docFile('doc_b.json'), envA);
+    fs.rmSync(`${docFile('doc_a.json')}.bak`, { force: true });
+    fs.rmSync(`${docFile('doc_b.json')}.bak`, { force: true });
+    assert.deepEqual(a.reload(), {});
+    assert.deepEqual(b.reload(), {});
+    assert.ok(a.loadError, 'swapped envelope preserved, not reset silently');
+  } finally {
     delete process.env.ZEN_STORE_ENCRYPTION_KEY;
   }
 });

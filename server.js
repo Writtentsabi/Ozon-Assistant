@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import { AsyncLocalStorage } from 'async_hooks';
 import {
 	google
@@ -23,6 +23,7 @@ import {
 } from './zen-pro.js';
 import { defineDoc, initPersistentStore, flushStore, envNum } from './zen-store.js';
 import { registerSyncRoutes, initSync, closeSync } from './zen-sync.js';
+import { registerPrivacyRoutes } from './zen-privacy.js';
 import {
 	Bot,
 	webhookCallback
@@ -52,9 +53,26 @@ app.set('trust proxy', parseTrustProxy(process.env.TRUST_PROXY));
 app.use((req, res, next) => {
   res.set('X-Content-Type-Options', 'nosniff');
   res.set('Referrer-Policy', 'no-referrer');
-  res.set('X-Frame-Options', 'SAMEORIGIN');
+  res.set('X-Frame-Options', 'DENY');
   res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  // CSP (audit Low: no CSP). The server serves JSON APIs plus
+  // the static privacy/deletion pages: no scripts at all,
+  // inline styles only for those pages, forms only to self
+  // (account-deletion request).
+  res.set('Content-Security-Policy',
+    "default-src 'none'; style-src 'self' 'unsafe-inline'; "
+    + "img-src 'self' data:; form-action 'self'; base-uri 'none'; "
+    + "frame-ancestors 'none'");
+  res.set('Cross-Origin-Opener-Policy', 'same-origin');
+  // API responses carry account/chat/entitlement data: never
+  // store them in shared caches. Public proxy endpoints opt
+  // back into caching explicitly where they already did.
+  if (req.path.startsWith('/api/')
+      && !['/api/weather', '/api/news', '/api/features',
+        '/api/play-store/release-notes', '/api/wakeup'].includes(req.path)) {
+    res.set('Cache-Control', 'no-store');
+  }
   next();
 });
 const PORT = process.env.PORT || 3000;
@@ -62,6 +80,14 @@ const CHAT_MODEL = process.env.CHAT_MODEL || "gemini-2.5-flash";
 const IMAGE_MODEL = process.env.IMAGE_MODEL || "gemini-2.5-flash-image";
 const ROUTER_MODEL = process.env.ROUTER_MODEL || "gemini-2.5-flash-lite";
 const FISH_TTS_MODEL = process.env.FISH_TTS_MODEL || "fish-audio/s3-pro:free";
+// OpenRouter fallback privacy (audit Medium): only route to
+// providers that do not collect/train on the prompt, unless the
+// owner explicitly relaxes it. If no such provider serves the
+// free chain, the fallback fails instead of leaking the prompt.
+const openRouterProvider = () => ({
+  data_collection: process.env.ZEN_OPENROUTER_DATA_COLLECTION === 'allow'
+    ? 'allow' : 'deny',
+});
 
 // --- MEMORY LIMITS (Render Free: ~512 MB instance, ~258 MB heap) ---
 const MAX_HISTORY_MESSAGES = envNum('MAX_HISTORY_MESSAGES', 40, { min: 1, max: 200 });
@@ -320,6 +346,15 @@ registerZenProRoutes(app, getAndroidPublisherClient);
 // AND DATABASE_URL is set AND the Postgres schema init
 // succeeded. No file fallback for accounts, ever.
 registerSyncRoutes(app);
+// Play-required public pages: /privacy, /terms,
+// /account-deletion (+ signed deletion-request forwarding).
+registerPrivacyRoutes(app, {
+  limiter: endpointLimiter(5, 3600 * 1000),
+  bodyParsers: [
+    express.urlencoded({ limit: '4kb', extended: false }),
+    express.json({ limit: '4kb' }),
+  ],
+});
 
 let releaseNotesCache = { at: 0, data: null };
 async function fetchLatestReleaseNotes() {
@@ -2236,6 +2271,7 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 			body: JSON.stringify({
 				models: freeModelsChain,
 				route: "fallback",
+				provider: openRouterProvider(),
 				max_tokens: 512,
 				response_format: {
 					type: "json_object"
@@ -2294,6 +2330,7 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 			body: JSON.stringify({
 				models: freeModelsChain,
 				route: "fallback",
+				provider: openRouterProvider(),
 				max_tokens: 512,
 				response_format: {
 					type: "json_object"
@@ -2335,6 +2372,7 @@ const openRouterResponse = await fetch("https://openrouter.ai/api/v1/chat/comple
 	body: JSON.stringify({
 		models: freeModelsChain,
 		route: "fallback",
+		provider: openRouterProvider(),
 		max_tokens: 4096,
 		messages: [{
 			role: 'system', content: SYSTEM_INSTRUCTION
@@ -3160,7 +3198,7 @@ function sanitizeTelegramChats(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
   const now = Date.now();
   for (const [key, entry] of Object.entries(v).slice(0, 2000)) {
-    if (!/^(user|group)_-?\d+(_topic_\d+)?$/.test(key)) continue;
+    if (!/^user_-?\d+$/.test(key) && !/^group_-?\d+_topic_\d+_user_-?\d+$/.test(key)) continue;
     const msgs = Array.isArray(entry) ? entry : entry?.messages;
     const updatedAt = Array.isArray(entry) ? now : (Number(entry?.updatedAt) || 0);
     if (!Array.isArray(msgs) || (updatedAt && now - updatedAt > TELEGRAM_HISTORY_TTL_MS)) {
@@ -3365,7 +3403,10 @@ const isReplyToBot = replyToMessage && replyToMessage.from?.id === ctx.me.id;
 const isMentioned = userPrompt.includes(`@${botUsername}`);
 const isDirectlyAddressed = isPrivateChat || isReplyToBot || isMentioned;
 
-const historyKey = isPrivateChat ? `user_${chatId}`: `group_${chatId}_topic_${threadId}`;
+// Group history is per-user (audit Medium: shared history let
+// one member's context leak into another's Zen answers).
+const historyKey = isPrivateChat ? `user_${chatId}`
+  : `group_${chatId}_topic_${threadId}_user_${ctx.from?.id || `m${ctx.message?.message_id || Date.now()}`}`;
 hydrateTelegramChats();
 let conversationHistory = chatHistories.get(historyKey) || [];
 
@@ -3916,6 +3957,13 @@ const allowedRepos = String(process.env.GITHUB_WEBHOOK_REPOSITORIES
 if (!payload?.repository?.full_name
     || !allowedRepos.includes(payload.repository.full_name)) {
 return res.status(403).send('Repository not allowed.');
+}
+// Private-repo commit messages/authors/branches must not be
+// posted to the public Telegram channel (audit Medium) unless
+// the owner explicitly opts in.
+if (payload.repository.private === true
+    && process.env.GITHUB_WEBHOOK_POST_PRIVATE !== 'true') {
+return res.status(200).send('Private repository event not posted.');
 }
 
 if (!payload || (!process.env.USER_TELEGRAM_TARGET_GROUP_ID && !process.env.TELEGRAM_TARGET_GROUP_ID)) {

@@ -1,159 +1,214 @@
-# OxyZen Account Sync — Server Phase 1
+# OxyZen Account Sync — Server protocol v2 (audit 2027-01-02/203)
 
 E2E-encrypted sync for `bookmarks`, `tabs`, `settings`. The server
 stores **ciphertext only**: record payloads and wrapped master keys
-are opaque base64 blobs it cannot decrypt. Login password ≠
-encryption key. Incognito / Tor / Reader / Zen chat data must never
-be sent here; `history` and `passwords` collections do not exist yet
-(404 `unknown_collection`).
+are opaque base64 blobs it cannot decrypt. Incognito / Tor / Reader /
+Zen chat data must never be sent here; `history` and `passwords`
+collections do not exist (404 `unknown_collection`).
 
 ## Enabling (owner steps on Render)
 
 Sync is **off by default**. Every `/api/sync/*` route answers
 `503 {"error":"sync_disabled","enabled":false}` until **all** of:
 
-1. `DATABASE_URL` set to a Postgres connection string (same database
-   as the document store is fine; sync creates its own `sync_*`
-   tables). There is deliberately **no file fallback** for accounts.
+1. `DATABASE_URL` set (Postgres; deliberately **no file fallback**).
 2. `ZEN_SYNC_ENABLED=true`.
-3. Schema init succeeded (watch logs for
-   `[sync] account sync enabled (Postgres)`).
+3. Schema init succeeded (log: `[sync] account sync enabled (Postgres)`).
+4. If `ZEN_SYNC_REQUIRE_EMAIL_VERIFICATION=true`, a valid mail webhook
+   (below) — otherwise sync refuses to enable at all.
 
-Optional env:
+Recommended from day one (no legacy accounts to migrate):
+`ZEN_SYNC_REQUIRE_AUTH_V2=true`, `ZEN_SYNC_REQUIRE_PAIRING_V2=true`,
+`ZEN_SYNC_REQUIRE_EMAIL_VERIFICATION=true` + mail webhook,
+`ZEN_PRIVACY_CONTACT_EMAIL=<public contact>`,
+`ZEN_SYNC_ENUMERATION_SECRET=<long random>`.
 
 | Var | Effect |
 |---|---|
 | `ZEN_SYNC_REGISTRATION_OPEN=false` | Close sign-ups; logins keep working |
 | `ZEN_SYNC_MAX_ACCOUNTS=<n>` | Hard account cap (0/unset = none) |
 | `ZEN_SYNC_REQUIRE_EMAIL_VERIFICATION=true` | Data endpoints 403 until email verified |
-| `ZEN_SYNC_MAIL_WEBHOOK_URL=https://…` | Receives `POST {kind, email, token, expires_at}` (`verify_email` / `password_reset`) |
-| `ZEN_SYNC_MAIL_WEBHOOK_SECRET=…` | Sent as `X-Zen-Sync-Mail-Secret` header |
-| `ZEN_DB_SSL`, `ZEN_DB_ALLOW_PLAINTEXT` | Same Postgres TLS rules as zen-store |
+| `ZEN_SYNC_MAIL_WEBHOOK_URL=https://…` + `ZEN_SYNC_MAIL_WEBHOOK_SECRET` (≥16) | Signed POST `{kind,email,token,expires_at}`; kinds: `verify_email`, `password_reset`, `email_change` (token set), `password_changed`, `password_reset`, `pairing_approved`, `device_revoked`, `email_changed`, `auth_upgraded`, `account_deleted`, `account_deletion_request` (token null). Headers: `X-Zen-Sync-Mail-Secret`, `X-Zen-Sync-Timestamp`, `X-Zen-Sync-Signature: sha256=HMAC(secret,"<ts>.<raw body>")`. Plain http refused except localhost (`ZEN_SYNC_ALLOW_INSECURE_MAIL_WEBHOOK=true` overrides). Redirects refused. |
+| `ZEN_SYNC_REGISTRATION_WEBHOOK_URL=https://…` + `_SECRET` (≥16) | Optional pre-registration veto: POST `{kind:"registration_check",email,device_platform}` signed the same way; must answer `200 {allow:true}`; 403 denies; any failure fails registration closed (503) |
+| `ZEN_SYNC_REQUIRE_AUTH_V2=true` | Refuse legacy v1 credentials (below) |
+| `ZEN_SYNC_REQUIRE_PAIRING_V2=true` | Refuse QR pairing without fingerprint |
+| `ZEN_SYNC_SESSION_ABSOLUTE_DAYS=90` | Hard session lifetime (1–365) |
+| `ZEN_SYNC_ENUMERATION_SECRET` | Keys fake auth-params salt for unknown emails |
+| `ZEN_DB_SSL`, `ZEN_DB_ALLOW_PLAINTEXT` | Postgres TLS rules (zen-store) |
 
-Before public rollout: configure the mail webhook + require email
-verification, and update the privacy policy / Play Data Safety.
+Public pages (Play): `GET /privacy`, `/privacy.json`, `/terms`,
+`/account-deletion`, `POST /account-deletion/request {email}` (generic
+202, forwards a signed `account_deletion_request` to the mail webhook;
+deletion only after ownership verification or in-app password delete),
+`/.well-known/security.txt` when a contact email is configured.
 
-## API contract (v1)
+## Auth protocol v2 — domain separation (audit C1)
 
-Base: `/api/sync`. JSON in/out, `Cache-Control: no-store`.
-Errors: `{"error":"<code>", ...}` with HTTP status below.
-Authenticated routes need `Authorization: Bearer <access_token>`.
-Access tokens live 15 min; refresh tokens 60 days, **rotating**:
-every refresh returns a new pair and invalidates the old refresh
-token (60 s grace for a lost reply; reuse after that revokes the
-session with `401 refresh_token_reuse`). Store refresh tokens in
-KeyStore-backed storage on device; never log tokens.
+The password never leaves the device. Client derivations (same
+PBKDF2-HMAC-SHA256 primitive as the existing `passwordKek`):
 
-### Status / auth
+```
+auth_salt   = 32 random bytes (base64 in JSON)
+auth_secret = PBKDF2(password, salt="oxyzen-auth-v2\0" || auth_salt,
+                     iterations>=600000, 32 bytes)   -> base64url, no padding
+kek_salt    = 16-32 random bytes
+KEK         = PBKDF2(password, salt="oxyzen-kek-v2\0" || kek_salt,
+                     iterations>=600000, 32 bytes)
+password wrap: AES-256-GCM(KEK, master_key,
+               AAD="oxyzen-wrapped-key-v2:<account_id>:password")
+kdf_params  = {v:2, kdf:"pbkdf2-hmac-sha256", domain:"oxyzen-kek-v2",
+               iterations, salt: base64(kek_salt)}
+```
 
-- `GET /status` → `200 {enabled:true, version:1, collections,
-  key_methods, registration_open, email_verification_required,
-  quotas}` or `503 sync_disabled`.
-- `POST /register {email, password, device?:{name,platform},
-  wrapped_keys?:[{method, wrapped_key, kdf_params}]}` →
-  `201 {account_id, device_id, email, email_verified:false,
-  access_token, refresh_token, access_expires_at,
-  refresh_expires_at, wrapped_keys, quotas}`.
-  Password 10–256 chars. `409 email_already_registered`,
-  `403 registration_closed`, `400 invalid_email|invalid_password`.
-- `POST /login {email, password, device_id?, device?}` → same shape
-  as register (200). Omit `device_id` to register a new device
-  (max 5 active, else `403 device_limit`); pass the stored
-  `device_id` to reuse it (`403 device_revoked` if revoked — mint a
-  fresh login without it). `401 invalid_credentials` (generic),
-  `429 account_locked` + `retry_after_seconds` after repeated
-  failures.
-- `POST /refresh {refresh_token}` → `200 {account_id, device_id,
-  access_token, refresh_token, access_expires_at,
-  refresh_expires_at}`; `401 unauthorized|refresh_token_reuse`.
-- `POST /logout {refresh_token}` or Bearer → `204`.
+Different salts **and** domain prefixes: `auth_secret` cannot unwrap
+the master key, and a server/log leak of `auth_secret` + wrapped key
+yields nothing. Server stores `scrypt(auth_secret)` + public
+`auth_salt`/`auth_kdf_params {v:2,kdf,domain:"oxyzen-auth-v2",iterations}`.
+The client may supply `account_id` (UUID) at registration so the wrap
+AAD can bind to it before the account exists.
 
-`wrapped_keys[]` in register/login responses:
-`{method:"password"|"recovery"|"passkey", wrapped_key (base64,
-opaque), kdf_params (object, KDF metadata only — never key
-material), version, stale, updated_at}`. `stale:true` on the
-password method means the login password was reset since wrapping:
-unlock via recovery key and re-wrap.
+Login flow: `POST /auth/params {email}` → `{auth_version:2, auth_salt,
+auth_kdf_params}` (unknown emails get a deterministic fake v2 salt, so
+no enumeration; legacy accounts honestly return `{auth_version:1}`),
+derive `auth_secret`, then `POST /login {email, auth_secret, …}`.
+A v2 account **never** accepts the raw `password` field.
 
-### Account / devices / keys
+Legacy v1 (raw password, pre-203 clients) still works unless
+`ZEN_SYNC_REQUIRE_AUTH_V2=true`. Migration: v1 login may include
+`upgrade_auth:{auth_secret,auth_salt,auth_kdf_params}` — the account
+upgrades atomically in the same login (`auth_upgraded:true`); the
+client then re-wraps the password key at v2 strength via `PUT /keys`
+(the fresh login counts as step-up). Authenticated alternative:
+`POST /auth/upgrade {current_password, auth_secret, auth_salt,
+auth_kdf_params, wrapped_keys?}` — revokes other sessions, rotates
+the current session's tokens, returns the new pair.
 
-- `GET /account` → `{account_id, email, email_verified, created_at,
-  device_id, device_count, storage_bytes, collections:{bookmarks,
-  tabs, settings} (live record counts), quotas}`.
-- `GET /devices` → `{devices:[{device_id, name, platform,
-  created_at, last_seen_at, revoked, current}]}`.
-- `POST /devices/:id/revoke` → `{ok:true, device_id, revoked:true}`;
-  kills that device's sessions. `404 device_not_found`.
-- `GET /keys` → `{wrapped_keys:[…]}` (as above).
-- `PUT /keys {keys:[{method, wrapped_key, kdf_params,
-  base_version}]}` → `{ok:true, keys:[{method, version}]}`.
-  `base_version` is the version you last saw (0 if none); mismatch
-  → `409 version_conflict {conflicts:[{method, current_version}]}`,
-  nothing written.
-- `POST /password/change {current_password, new_password,
-  wrapped_keys?}` → `{ok:true}`; other sessions revoked. Pass the
-  re-wrapped password key in the same call so it never goes stale.
-- `POST /password/reset-request {email}` → always `202 {ok:true}`
-  (token delivered via mail webhook if configured).
-- `POST /password/reset {email, token, new_password}` → `{ok:true}`;
-  all sessions revoked, password wrapped key marked `stale`.
-  **Reset does not recover encrypted data** — recovery key required.
-- `POST /verify-email {email, token}` → `{ok:true,
-  email_verified:true}`; `POST /verify-email/resend` (Bearer) → 202.
-- `GET /export` → full ciphertext export
-  `{format:"oxyzen-sync-export", version:1, exported_at, account,
-  wrapped_keys, devices, collections:{bookmarks:[records], …}}`
-  (records include tombstones). Attachment filename
-  `oxyzen-sync-export.json`.
-- `DELETE /account {password, confirm:"DELETE"}` → `204`; account,
-  devices, sessions, keys, records and audit rows all deleted.
+Credential fields everywhere else:
 
-### Records
+- Register: `{email, account_id?, auth_version:2, auth_secret,
+  auth_salt, auth_kdf_params, device?, wrapped_keys?}` (or legacy
+  `{password}` when v1 allowed). Both present → 400.
+- Password change: `{current_auth_secret, new_auth_secret,
+  new_auth_salt, new_auth_kdf_params, wrapped_keys?}` (legacy
+  `current_password`/`new_password` for v1). Other sessions revoked,
+  current session tokens **rotate** — store the returned pair. Without
+  `wrapped_keys`, the password wrap is marked `stale`.
+- Password reset: `{email, token, new_auth_secret, new_auth_salt,
+  new_auth_kdf_params, wrapped_keys?}`. Legacy-shaped reset on a v2
+  account is refused **before** the token is consumed. All sessions
+  revoked; password wrap `stale` unless re-wrapped in the same call.
+  Reset never recovers encrypted data — recovery key required.
+- Account delete: `{auth_secret, confirm:"DELETE"}` (legacy
+  `{password, confirm:"DELETE"}`).
+
+## Step-up (audit High)
+
+Pairing approval, wrapped-key replace/restore, recovery-key delete,
+device revoke, session revoke/revoke-others, export, email change and
+logout-all require more than an access token. Any of:
+
+1. **Fresh auth**: session password-authenticated <5 min ago
+   (login/register/password-change; `step_up_fresh_until` in
+   responses). Paired sessions are never fresh.
+2. **Step-up token**: `POST /auth/step-up {purpose, auth_secret}`
+   (legacy `{password}`) → `{step_up_token, expires_at}` — 5 min,
+   single-use, bound to session+purpose. Send as body
+   `step_up_token` or header `X-Zen-Step-Up` (for GET export/history).
+   Purposes: `pairing_approve`, `keys_replace`, `keys_restore`,
+   `recovery_delete`, `device_revoke`, `sessions_revoke`, `export`,
+   `email_change`, `logout_all`.
+3. **Inline proof**: `{auth_secret}` (or legacy `{password}`) in the
+   sensitive request body itself.
+
+Missing proof → `403 {error:"step_up_required", purpose,
+step_up_endpoint}`; wrong proof → `401 invalid_step_up`. Five failed
+proofs revoke the session. Client UX: on 403, prompt for the password,
+derive `auth_secret`, retry with the step-up token.
+
+## QR pairing v2 (audit C2)
+
+1. New device: generate EC P-256 keypair, `fingerprint =
+   hex(SHA-256(SPKI DER public key))`, `POST /pairing/start
+   {public_key, public_key_fingerprint, device}` →
+   `{pairing_id, pairing_secret, protocol:2, sas_code,
+   qr_payload:"oxyzen-pair:v2:<id>:<secret>:<fingerprint>"}`.
+   Show the QR **and** the 6-digit `sas_code`.
+2. Approving device scans the QR, `POST /pairing/challenge` (auth) →
+   `{public_key, public_key_fingerprint, sas_code, device_name…}`.
+   **Verify** `hex(SHA-256(public_key DER))` equals the fingerprint
+   from the QR, show device name + SAS, and require the user to
+   confirm the SAS matches the new device's screen. A server that
+   substitutes its own key fails the fingerprint check.
+3. Encrypt the master key to the verified public key: ephemeral ECDH
+   P-256 → HKDF-SHA256(salt=pairing_id,
+   info=`oxyzen-pair-v2:<fingerprint>`) → AES-256-GCM with
+   AAD=`oxyzen-pair-v2:<pairing_id>:<fingerprint>`; blob JSON
+   `{v:2, fingerprint, ephemeral_public_key, nonce, ciphertext}`
+   base64. `POST /pairing/approve` (auth + step-up
+   `pairing_approve`) with `{pairing_id, pairing_secret,
+   encrypted_master_key, confirmed_fingerprint, confirmed_sas}`.
+   Mismatched fingerprint/SAS/blob → 400, nothing approved.
+4. New device `POST /pairing/poll {pairing_id, pairing_secret}` →
+   202 pending / 200 `{protocol:2, public_key_fingerprint,
+   encrypted_master_key, encrypted_session}` (one-time claim; the
+   session bundle uses the same v2 blob format). Verify the returned
+   fingerprint is your own before decrypting.
+
+5-minute expiry. v1 pairing (no fingerprint) remains only for
+migration unless `ZEN_SYNC_REQUIRE_PAIRING_V2=true`.
+
+## Sessions, devices, account
+
+Access tokens 15 min; refresh tokens 60 days rotating (60 s grace,
+reuse after grace revokes the session) **and** a hard absolute cap
+(default 90 days from session creation; refresh never extends past
+it; `session_absolute_expires_at` in token responses).
+
+- `GET /account` → incl. `auth_version`, `pending_email`,
+  `step_up_fresh_until`, `session_absolute_expires_at`.
+- `GET /devices`, `POST /devices/:id/revoke` (step-up).
+- `GET /sessions`, `DELETE /sessions/:id` (step-up unless current),
+  `POST /sessions/revoke-others` (step-up), `POST /logout`
+  (refresh token or Bearer), `POST /logout-all` (step-up).
+- `GET /keys`, `PUT /keys {keys:[{method,wrapped_key,kdf_params,
+  base_version}]}` (step-up; 409 on version conflict, nothing
+  written), `DELETE /keys/recovery` (step-up). Replaced/deleted wraps
+  are archived (last 5/method): `GET /keys/history` +
+  `POST /keys/restore {method, history_version, base_version}`
+  (step-up `keys_restore`).
+- `POST /email/change {new_email}` (step-up) → 202; token mailed to
+  the **new** address; `POST /email/change/confirm {token}` switches
+  the email, marks it verified and revokes all sessions.
+- `POST /verify-email {email,token}`, `POST /verify-email/resend`
+  (auth). Mail tokens: verify 24 h, reset/email-change 1 h,
+  single-use, 60 s resend cooldown per kind.
+- `GET /export` (step-up) → full ciphertext export.
+- `DELETE /account` → 204; everything cascades, audit rows included.
+
+## Records
 
 Collections: `bookmarks | tabs | settings` only.
+`GET /:collection?since=<cursor>&limit=<1..500>` delta sync with
+tombstones (`deleted:true`, ciphertext null, kept 90 days).
+`POST /:collection/batch {records:[{record_id, base_version,
+ciphertext, nonce} | {record_id, base_version, deleted:true}]}` —
+all-or-nothing, 409 `version_conflict` on any stale `base_version`,
+≤500 records / ≤1 MB per batch, 10 MB + 100 000 records per account.
+After a batch, delta-fetch from your **previous** cursor.
 
-- `GET /:collection?since=<cursor>&limit=<1..500>` →
-  `{collection, records:[{record_id, version, ciphertext, nonce,
-  deleted, device_id, seq, updated_at}], next_cursor, has_more}`.
-  Delta sync: start `since=0`, then persist `next_cursor` per
-  collection and page while `has_more`. Tombstones have
-  `ciphertext:null, nonce:null, deleted:true` (kept 90 days).
-- `POST /:collection/batch {records:[{record_id, base_version,
-  ciphertext, nonce} | {record_id, base_version, deleted:true}]}`
-  → `{ok:true, collection, results:[{record_id, version, seq}],
-  cursor, storage_bytes, quota_bytes}`.
-  - `record_id`: client-generated `[A-Za-z0-9_-]{1,128}` (UUID ok).
-  - `base_version`: version you last saw, `0` for a new record.
-    Any mismatch → whole batch `409 version_conflict
-    {conflicts:[{record_id, current_version, deleted, updated_at}]}`,
-    **nothing written** — delta-fetch, merge client-side, retry.
-  - `ciphertext`: base64, 16 B–512 KB decoded; `nonce`: base64,
-    12–32 B decoded. Tombstones must not carry ciphertext/nonce.
-  - Limits: ≤500 records and ≤1 MB decoded ciphertext+nonce per
-    batch (`413 batch_too_large`), 10 MB ciphertext per account and
-    100 000 records (`413 quota_exceeded`).
-  - After a batch, delta-fetch from your **previous** cursor — do
-    not jump straight to the batch `cursor`, or another device's
-    records written just before yours would be skipped.
+## Rate limits / abuse
 
-### Rate limits / abuse
-
-Per-IP: register 10/h, login+reset+verify 20/15 min, refresh+logout
-120/h, reset-request 5/h. Per-account: reads 120/min, writes 60/min,
-export/delete/password-change/verify-resend 5/h. `429
-too_many_requests` + `Retry-After`. Progressive account lockout
-after 5 failed logins (1→30 min). Passwords hashed with scrypt
-(N=32768); tokens stored as SHA-256 hashes only; no plaintext
-(password, token, email, ciphertext) in logs; audit table holds
-event names + timestamps only.
+Per-IP: register 10/h, login+auth-params+reset+verify 20/15 min,
+pairing-start 10/h, refresh+logout 120/h, reset-request 5/h.
+Per-account: reads 120/min, writes 60/min, sensitive 5/h, step-up
+20/h. Progressive login lockout after 5 failures (1→30 min; verified
+before the lock check so lock state is not a timing oracle). Tokens
+stored as SHA-256 hashes only; no plaintext (password, auth_secret,
+token, email, ciphertext) in logs; audit table holds event names +
+timestamps only, kept 180 days.
 
 ## Tests
 
 `node --test zen-sync.test.js` — DB tests run the real SQL against
 pg-mem when installed (`npm install --no-save pg-mem`), otherwise
 they skip; validation/password/flag-off tests always run.
-
-
-## QR pairing (code 188)
-
-POST /api/sync/pairing/start, /challenge (auth), /approve (auth), /poll. Ephemeral ECDH P-256, HKDF-SHA256, AES-256-GCM, five-minute expiry, one-time claim. Master key is device-to-device ciphertext; session bundle is encrypted to the new device public key.

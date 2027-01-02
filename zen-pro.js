@@ -50,11 +50,15 @@ function timingEq(a, b) {
 //    scrypt when convenient - a leaked sha256 of a weak code is
 //    brute-forceable offline, scrypt is not)
 //  ZEN_OWNER_INSTALL_HASHES = comma-separated sha256(installId)
-//    hashes shown in Settings > Zen Pro on his phone
+//    hashes shown in Settings > Zen Pro on his phone. An
+//    install id is a bearer value sent on every call, so this
+//    path is OFF unless ZEN_OWNER_ALLOW_INSTALL_HASH=true is
+//    also set (audit 203 Medium: owner install bearer). The
+//    owner code above is the supported path.
 // The code is typed once in Settings > Zen Pro and sent as the
 // X-Zen-Owner-Code header on Zen calls.
 const ownerCodeCache = new Map(); // sha(code) -> {at, envFp}, TTL-bounded
-const OWNER_CACHE_TTL_MS = 60 * 60 * 1000;
+const OWNER_CACHE_TTL_MS = 15 * 60 * 1000;
 // Recent failures are cached briefly so a repeated wrong code
 // cannot force a scrypt run on every request (the rate-limiter
 // skip check calls isOwner); distinct guesses still pay scrypt.
@@ -137,6 +141,7 @@ export function isOwner(req, { codeOnly = false } = {}) {
     const code = String(req.get?.('x-zen-owner-code') || '');
     if (code && verifyOwnerCode(code, req.ip)) return true;
     if (codeOnly) return false;
+    if (process.env.ZEN_OWNER_ALLOW_INSTALL_HASH !== 'true') return false;
     const allow = (process.env.ZEN_OWNER_INSTALL_HASHES || '')
       .split(',').map((v) => v.trim().toLowerCase()).filter(Boolean);
     const install = String(req.get?.('x-zen-install') || '');

@@ -175,7 +175,12 @@ test('H3: RTDN OIDC requires service-account email; secret header-only', async (
 test('M4: install-hash owner cannot export; scrypt disables legacy SHA', async () => {
   process.env.ZEN_OWNER_INSTALL_HASHES = sha('owner-install');
   const byInstall = fakeReq({ headers: { 'x-zen-install': 'owner-install' } });
+  // Audit 203: install-hash owner is opt-in only (bearer value).
+  delete process.env.ZEN_OWNER_ALLOW_INSTALL_HASH;
+  assert.equal(zp.isOwner(byInstall), false);
+  process.env.ZEN_OWNER_ALLOW_INSTALL_HASH = 'true';
   assert.equal(zp.isOwner(byInstall), true);
+  delete process.env.ZEN_OWNER_ALLOW_INSTALL_HASH;
   assert.equal(zp.isOwner(byInstall, { codeOnly: true }), false);
   process.env.ZEN_OWNER_CODE_SCRYPT = zp.hashOwnerCode('new-long-owner-code');
   zp._resetStoreCacheForTests();
@@ -291,4 +296,18 @@ test('Low: TTS cache refund/dedupe, CORS, trust proxy, no-op refunds', () => {
   assert.match(server, /noCharge/);
   assert.doesNotMatch(server, /Number\(process\.env\./);
   assert.doesNotMatch(zenPro, /Number\(process\.env\./);
+});
+
+test('audit 203: privacy/deletion pages and signed deletion request', async () => {
+  const privacy = await import('./zen-privacy.js');
+  const env = { ZEN_PRIVACY_CONTACT_EMAIL: 'privacy@example.com' };
+  assert.match(privacy.privacyHtml(env), /end-to-end/);
+  assert.match(privacy.privacyHtml(env), /privacy@example\.com/);
+  assert.match(privacy.deletionHtml(env), /account-deletion\/request/);
+  assert.equal(privacy.privacyContact({ ZEN_PRIVACY_CONTACT_EMAIL: 'nope' }), '');
+  const serverSrc = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  assert.match(serverSrc, /Content-Security-Policy/);
+  assert.match(serverSrc, /data_collection/);
+  assert.match(serverSrc, /GITHUB_WEBHOOK_POST_PRIVATE/);
+  assert.match(serverSrc, /_user_\$\{ctx\.from/);
 });

@@ -92,7 +92,15 @@ const checksum = (data) => crypto.createHash('sha256')
 // file but does not know the secret). Legacy plain-checksum
 // envelopes are still read once and rewritten signed, unless
 // ZEN_STORE_REQUIRE_HMAC=true.
-const hmacChecksum = (data) => {
+const hmacChecksum = (data, context = '') => {
+  const secret = process.env.ZEN_STORE_HMAC_SECRET || '';
+  // Context (document name) is bound in, so an envelope cannot
+  // be swapped between documents (audit: store AAD).
+  return secret ? crypto.createHmac('sha256', secret)
+    .update(`zen-store-v2:${context}\0${JSON.stringify(data)}`)
+    .digest('hex') : null;
+};
+const legacyHmacChecksum = (data) => {
   const secret = process.env.ZEN_STORE_HMAC_SECRET || '';
   return secret ? crypto.createHmac('sha256', secret)
     .update(JSON.stringify(data)).digest('hex') : null;
@@ -115,13 +123,16 @@ function storeEncryptionKey() {
   }
   return key;
 }
-function encryptData(data) {
+function encryptData(data, context = '') {
   const key = storeEncryptionKey();
   if (!key) return null;
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  // AAD binds the ciphertext to its document (or the export
+  // format): swapping envelopes between docs fails auth.
+  cipher.setAAD(Buffer.from(`zen-store-v2:${context}`));
   const ct = Buffer.concat([cipher.update(JSON.stringify(data), 'utf8'), cipher.final()]);
-  return { alg: 'aes-256-gcm', iv: iv.toString('base64'),
+  return { v: 2, alg: 'aes-256-gcm', iv: iv.toString('base64'),
     tag: cipher.getAuthTag().toString('base64'), ct: ct.toString('base64') };
 }
 function preserveError(message) {
@@ -129,12 +140,15 @@ function preserveError(message) {
   e.preserveStoreFile = true; // key/HMAC problem: never quarantine/reset
   return e;
 }
-function decryptData(enc) {
+function decryptData(enc, context = '') {
   let key;
   try { key = storeEncryptionKey(); } catch (e) { throw preserveError(e.message); }
   if (!key) throw preserveError('store data is encrypted but ZEN_STORE_ENCRYPTION_KEY is not set');
   const decipher = crypto.createDecipheriv('aes-256-gcm', key,
     Buffer.from(enc.iv, 'base64'));
+  // v2 envelopes carry AAD; legacy v1 (no v field) had none and
+  // is read once, then rewritten as v2 on the next save.
+  if (enc.v === 2) decipher.setAAD(Buffer.from(`zen-store-v2:${context}`));
   decipher.setAuthTag(Buffer.from(enc.tag, 'base64'));
   try {
     return JSON.parse(Buffer.concat([
@@ -159,18 +173,21 @@ function stripDangerousKeys(obj, depth = 0) {
 // File backend: checksum envelope {__zenStore:{v,savedAt,checksum},
 // data}. Legacy bare-JSON files (everything written before this
 // module) are still read, with the file mtime as savedAt.
-function readDocFile(file) {
+function readDocFile(file, context = '') {
   const raw = fs.readFileSync(file, 'utf8');
   const parsed = JSON.parse(raw);
   if (!isPlainObject(parsed)) throw new Error('store file is not an object');
   if (isPlainObject(parsed.__zenStore) && ('data' in parsed || 'enc' in parsed)) {
-    const data = 'enc' in parsed ? decryptData(parsed.enc) : parsed.data;
+    const data = 'enc' in parsed ? decryptData(parsed.enc, context) : parsed.data;
     if (!isPlainObject(data)) throw new Error('store envelope data is not an object');
     const meta = parsed.__zenStore;
     if (meta.hmac) {
-      const expected = hmacChecksum(data);
-      if (!expected || meta.hmac.length !== expected.length
-          || !crypto.timingSafeEqual(Buffer.from(meta.hmac), Buffer.from(expected))) {
+      const expected = hmacChecksum(data, context);
+      const legacy = legacyHmacChecksum(data);
+      const matches = (candidate) => Boolean(candidate)
+        && meta.hmac.length === candidate.length
+        && crypto.timingSafeEqual(Buffer.from(meta.hmac), Buffer.from(candidate));
+      if (!matches(expected) && !matches(legacy)) {
         throw preserveError('store HMAC mismatch (wrong ZEN_STORE_HMAC_SECRET?)');
       }
     } else if (process.env.ZEN_STORE_REQUIRE_HMAC === 'true'
@@ -197,19 +214,22 @@ function quarantine(file) {
 }
 let tmpCounter = 0;
 function atomicWriteFile(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.tmp-${process.pid}-${tmpCounter += 1}`;
-  const fd = fs.openSync(tmp, 'w');
+  // Store files hold chat history / entitlement state: owner
+  // read/write only, regardless of umask (audit: store perms).
+  const fd = fs.openSync(tmp, 'w', 0o600);
   try { fs.writeSync(fd, text, 'utf8'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   fs.renameSync(tmp, file);
+  try { fs.chmodSync(file, 0o600); } catch (_) { }
   try { // fsync the directory so the rename itself is durable
     const dirFd = fs.openSync(path.dirname(file), 'r');
     try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
   } catch (_) { }
 }
 function writeDocFile(doc, serialized) {
-  const hmac = hmacChecksum(doc.data);
-  const enc = encryptData(doc.data);
+  const hmac = hmacChecksum(doc.data, doc.name);
+  const enc = encryptData(doc.data, doc.name);
   const envelope = JSON.stringify({
     __zenStore: { v: 1, savedAt: doc.savedAt, checksum: checksum(doc.data),
       ...(hmac ? { hmac } : {}), ...(enc ? { encrypted: true } : {}) },
@@ -264,7 +284,7 @@ export function defineDoc(name, { file, defaultValue, sanitize, pgDebounceMs = 2
     for (const candidate of [doc.file, `${doc.file}.bak`]) {
       try {
         if (!fs.existsSync(candidate)) continue;
-        const { data, savedAt } = readDocFile(candidate);
+        const { data, savedAt } = readDocFile(candidate, name);
         doc.data = stripDangerousKeys(doc.sanitize(data));
         doc.savedAt = savedAt;
         doc.loaded = true;
@@ -324,7 +344,9 @@ export function defineDoc(name, { file, defaultValue, sanitize, pgDebounceMs = 2
     // so importers/callers can stop failing silently (audit M2).
     save({ deferFileMs = 0 } = {}) {
       if (!doc.loaded) loadFromFile();
-      doc.savedAt = Date.now();
+      // Monotonic: two saves in the same millisecond must still
+      // order correctly against the Postgres saved_at guard.
+      doc.savedAt = Math.max(Date.now(), doc.savedAt + 1);
       let result = { ok: true, deferred: deferFileMs > 0 };
       if (deferFileMs > 0 && !doc.loadError) {
         doc.fileDirty = true;
@@ -380,55 +402,80 @@ function schedulePgDrain(delayMs) {
 // when ZEN_STORE_ENCRYPTION_KEY is set (audit M2). Legacy
 // plaintext rows still read; they are rewritten encrypted on the
 // next save once a key exists.
-function encodePgValue(data) {
-  const enc = encryptData(data);
+function encodePgValue(data, context = '') {
+  const enc = encryptData(data, context);
   return enc ? { __zenEnc: enc } : data;
 }
-function decodePgValue(value) {
+function decodePgValue(value, context = '') {
   const parsed = typeof value === 'string' ? JSON.parse(value) : value;
   if (isPlainObject(parsed) && isPlainObject(parsed.__zenEnc)) {
-    return decryptData(parsed.__zenEnc);
+    return decryptData(parsed.__zenEnc, context);
   }
   return parsed;
 }
 async function upsertDoc(doc) {
   if (doc.loadError) throw new Error(`${doc.name}: ${doc.loadError}`);
-  // Audit M2: whole-document last-writer-wins let a stale
-  // instance resurrect a revocation another instance had just
-  // written. Docs with a merge callback re-read the row first
-  // and merge (revocations union, usage max, ...), adopting the
-  // merged result into memory so this instance also converges.
-  if (doc.merge) {
-    const res = await pool.query(
-      'SELECT value, saved_at FROM zen_kv WHERE key = $1', [doc.name]);
-    const row = res.rows?.[0];
-    if (row) {
-      const remote = stripDangerousKeys(doc.sanitize(decodePgValue(row.value)));
-      const merged = stripDangerousKeys(doc.sanitize(
-        doc.merge(remote, structuredClone(doc.data))));
-      if (checksum(merged) !== checksum(doc.data)) {
-        doc.data = merged;
-        doc.savedAt = Math.max(doc.savedAt, Date.parse(row.saved_at) || 0, Date.now());
-        try { doc.writeFileNow?.(); } catch (_) { }
+  // The read-merge-write cycle runs under a per-document
+  // advisory lock (audit: store race) so two instances cannot
+  // merge against the same stale row and resurrect each
+  // other's deletions. Fakes without connect() run unlocked.
+  const client = typeof pool.connect === 'function'
+    ? await pool.connect() : pool;
+  const inTx = client !== pool;
+  try {
+    if (inTx) {
+      await client.query('BEGIN');
+      await client.query(
+        'SELECT pg_advisory_xact_lock(hashtext($1))', [`zen-store:${doc.name}`])
+        .catch(() => { }); // engine without advisory locks: merge still applies
+    }
+    // Audit M2: whole-document last-writer-wins let a stale
+    // instance resurrect a revocation another instance had just
+    // written. Docs with a merge callback re-read the row first
+    // and merge (revocations union, usage max, ...), adopting
+    // the merged result into memory so this instance converges.
+    if (doc.merge) {
+      const res = await client.query(
+        'SELECT value, saved_at FROM zen_kv WHERE key = $1', [doc.name]);
+      const row = res.rows?.[0];
+      if (row) {
+        const remote = stripDangerousKeys(
+          doc.sanitize(decodePgValue(row.value, doc.name)));
+        const merged = stripDangerousKeys(doc.sanitize(
+          doc.merge(remote, structuredClone(doc.data))));
+        if (checksum(merged) !== checksum(doc.data)) {
+          doc.data = merged;
+          doc.savedAt = Math.max(doc.savedAt,
+            Date.parse(row.saved_at) || 0, Date.now());
+          try { doc.writeFileNow?.(); } catch (_) { }
+        }
       }
     }
+    const serialized = JSON.stringify(encodePgValue(doc.data, doc.name));
+    const hash = checksum(doc.data);
+    if (hash !== doc.lastPgHash) {
+      if (Buffer.byteLength(serialized) > MAX_DOC_BYTES) {
+        throw new Error(
+          `document ${doc.name} exceeds ${MAX_DOC_BYTES} bytes; not persisted`);
+      }
+      await client.query(
+        `INSERT INTO zen_kv (key, value, saved_at)
+         VALUES ($1, $2::jsonb, to_timestamp($3 / 1000.0))
+         ON CONFLICT (key) DO UPDATE
+           SET value = EXCLUDED.value, saved_at = EXCLUDED.saved_at
+           WHERE zen_kv.saved_at < EXCLUDED.saved_at`,
+        [doc.name, serialized, doc.savedAt],
+      );
+      doc.lastPgHash = hash;
+      lastWriteAt = Date.now();
+    }
+    if (inTx) await client.query('COMMIT');
+  } catch (e) {
+    if (inTx) { try { await client.query('ROLLBACK'); } catch (_) { } }
+    throw e;
+  } finally {
+    if (inTx) client.release?.();
   }
-  const serialized = JSON.stringify(encodePgValue(doc.data));
-  const hash = checksum(doc.data);
-  if (hash === doc.lastPgHash) return; // unchanged since last upsert
-  if (Buffer.byteLength(serialized) > MAX_DOC_BYTES) {
-    throw new Error(`document ${doc.name} exceeds ${MAX_DOC_BYTES} bytes; not persisted`);
-  }
-  await pool.query(
-    `INSERT INTO zen_kv (key, value, saved_at)
-     VALUES ($1, $2::jsonb, to_timestamp($3 / 1000.0))
-     ON CONFLICT (key) DO UPDATE
-       SET value = EXCLUDED.value, saved_at = EXCLUDED.saved_at
-       WHERE zen_kv.saved_at <= EXCLUDED.saved_at`,
-    [doc.name, serialized, doc.savedAt],
-  );
-  doc.lastPgHash = hash;
-  lastWriteAt = Date.now();
 }
 async function drainPgQueue(force = false) {
   if (pgWriting || backend !== 'postgres' || !pool) return;
@@ -551,7 +598,7 @@ async function initPostgres(databaseUrl, generation = initGeneration) {
       if (row && doc.merge && !doc.loadError) {
         // Merge both copies (audit M2): neither side can erase
         // the other's revocations/sessions by being newer.
-        const remote = stripDangerousKeys(doc.sanitize(decodePgValue(row.value)));
+        const remote = stripDangerousKeys(doc.sanitize(decodePgValue(row.value, doc.name)));
         doc.data = stripDangerousKeys(doc.sanitize(
           doc.merge(remote, structuredClone(doc.data))));
         doc.savedAt = Math.max(doc.savedAt, rowSavedAt, Date.now());
@@ -559,7 +606,7 @@ async function initPostgres(databaseUrl, generation = initGeneration) {
         try { writeDocFile(doc); } catch (_) { }
         await upsertDoc(doc);
       } else if (row && rowSavedAt >= doc.savedAt) { // tie: Postgres is canonical
-        doc.data = stripDangerousKeys(doc.sanitize(decodePgValue(row.value)));
+        doc.data = stripDangerousKeys(doc.sanitize(decodePgValue(row.value, doc.name)));
         doc.savedAt = rowSavedAt;
         doc.loadError = '';
         doc.lastPgHash = checksum(doc.data);
@@ -668,7 +715,7 @@ export function exportSnapshot() {
   // encrypted too (it contains chat history); importSnapshot
   // decrypts with the same key. Without a key it stays plain
   // JSON and must be handled as a sensitive file.
-  const enc = encryptData(snapshot);
+  const enc = encryptData(snapshot, 'zen-store-export');
   return enc
     ? { format: 'zen-store-export', version: 2, encrypted: true, enc }
     : snapshot;
@@ -676,7 +723,7 @@ export function exportSnapshot() {
 export function importSnapshot(snapshot) {
   if (isPlainObject(snapshot) && snapshot.format === 'zen-store-export'
       && snapshot.encrypted && isPlainObject(snapshot.enc)) {
-    snapshot = decryptData(snapshot.enc); // throws if key missing/wrong
+    snapshot = decryptData(snapshot.enc, 'zen-store-export'); // throws if key missing/wrong
   }
   if (!isPlainObject(snapshot) || snapshot.format !== 'zen-store-export'
       || !isPlainObject(snapshot.docs)) {
@@ -700,16 +747,26 @@ export function importSnapshot(snapshot) {
     plan.push([doc, name, stripDangerousKeys(structuredClone(doc.sanitize(
       structuredClone(data))))]);
   }
+  // Snapshot current state so a mid-import persistence failure
+  // rolls every document back instead of leaving a half-import.
+  const backup = plan.map(([doc]) => [doc, structuredClone(doc.handle.get())]);
   const imported = [];
-  for (const [doc, name, data] of plan) {
-    doc.handle.replace(data);
-    // Audit M2: a save that failed (disk full, preserved-file
-    // refusal, oversize) must surface, not report success.
-    const result = doc.handle.lastSaveResult;
-    if (result && !result.ok) {
-      throw new Error(`import of ${name} could not be persisted: ${result.error}`);
+  try {
+    for (const [doc, name, data] of plan) {
+      doc.handle.replace(data);
+      // Audit M2: a save that failed (disk full, preserved-file
+      // refusal, oversize) must surface, not report success.
+      const result = doc.handle.lastSaveResult;
+      if (result && !result.ok) {
+        throw new Error(`import of ${name} could not be persisted: ${result.error}`);
+      }
+      imported.push(name);
     }
-    imported.push(name);
+  } catch (e) {
+    for (const [doc, data] of backup) {
+      try { doc.handle.replace(data); } catch (_) { }
+    }
+    throw e;
   }
   return imported;
 }
