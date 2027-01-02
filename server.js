@@ -50,6 +50,9 @@ function parseTrustProxy(raw) {
 }
 app.set('trust proxy', parseTrustProxy(process.env.TRUST_PROXY));
 // L1: security headers (no helmet dependency needed for these).
+// Code 205: DENY + frame-ancestors 'none' are intentional. The
+// OxyZen start page opens native Zen chat; it must not embed
+// this website in an iframe (ERR_BLOCKED_BY_RESPONSE by design).
 app.use((req, res, next) => {
   res.set('X-Content-Type-Options', 'nosniff');
   res.set('Referrer-Policy', 'no-referrer');

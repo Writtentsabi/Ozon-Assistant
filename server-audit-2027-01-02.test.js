@@ -311,3 +311,9 @@ test('audit 203: privacy/deletion pages and signed deletion request', async () =
   assert.match(serverSrc, /GITHUB_WEBHOOK_POST_PRIVATE/);
   assert.match(serverSrc, /_user_\$\{ctx\.from/);
 });
+
+test('code 205: Zen website stays non-embeddable; app opens native chat', () => {
+  assert.match(server, /X-Frame-Options', 'DENY'/);
+  assert.match(server, /frame-ancestors 'none'/);
+  assert.doesNotMatch(server, /frame-ancestors[^"']*(file:|oxyzen|start)/i);
+});
