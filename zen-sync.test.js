@@ -554,3 +554,73 @@ dbTest('status endpoint describes the contract', async () => {
   assert.deepEqual(res.body.collections, ['bookmarks', 'tabs', 'settings']);
   assert.equal(res.headers['cache-control'], 'no-store');
 });
+
+dbTest('QR pairing: approve transfers only ciphertext, claim is one-time', async () => {
+  const { dispatch, pool, advance } = await makeService();
+  const reg = await dispatch('POST', '/api/sync/register', { body: registerBody() });
+  const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const publicKey = pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const start = await dispatch('POST', '/api/sync/pairing/start', {
+    body: { public_key: publicKey, device: { name: 'New phone', platform: 'android' } },
+  });
+  assert.equal(start.statusCode, 201);
+  assert.match(start.body.qr_payload, /^oxyzen-pair:v1:/);
+  const pending = await dispatch('POST', '/api/sync/pairing/poll', {
+    body: { pairing_id: start.body.pairing_id, pairing_secret: start.body.pairing_secret },
+  });
+  assert.equal(pending.statusCode, 202);
+
+  // Old device encrypts a dummy master key to the new public key.
+  const { pairingEncrypt } = await import('./zen-sync.js');
+  const encryptedMasterKey = pairingEncrypt(publicKey, start.body.pairing_id,
+    Buffer.alloc(32, 7));
+  const approve = await dispatch('POST', '/api/sync/pairing/approve', {
+    token: reg.body.access_token,
+    body: {
+      pairing_id: start.body.pairing_id,
+      pairing_secret: start.body.pairing_secret,
+      encrypted_master_key: encryptedMasterKey,
+    },
+  });
+  assert.equal(approve.statusCode, 200);
+  const stored = await pool.query(
+    'SELECT encrypted_master_key, encrypted_session FROM sync_pairing_sessions');
+  assert.ok(!stored.rows[0].encrypted_session.includes('oat_'));
+
+  const claim = await dispatch('POST', '/api/sync/pairing/poll', {
+    body: { pairing_id: start.body.pairing_id, pairing_secret: start.body.pairing_secret },
+  });
+  assert.equal(claim.statusCode, 200);
+  const decrypt = (blob) => {
+    const obj = JSON.parse(Buffer.from(blob, 'base64').toString('utf8'));
+    const ephemeral = crypto.createPublicKey({
+      key: Buffer.from(obj.ephemeral_public_key, 'base64'), format: 'der', type: 'spki',
+    });
+    const shared = crypto.diffieHellman({ privateKey: pair.privateKey, publicKey: ephemeral });
+    const key = Buffer.from(crypto.hkdfSync('sha256', shared,
+      Buffer.from(start.body.pairing_id), Buffer.from('oxyzen-pair-v1'), 32));
+    const raw = Buffer.from(obj.ciphertext, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key,
+      Buffer.from(obj.nonce, 'base64'));
+    decipher.setAAD(Buffer.from(`oxyzen-pair-v1:${start.body.pairing_id}`));
+    decipher.setAuthTag(raw.subarray(raw.length - 16));
+    return Buffer.concat([decipher.update(raw.subarray(0, raw.length - 16)), decipher.final()]);
+  };
+  assert.deepEqual(decrypt(claim.body.encrypted_master_key), Buffer.alloc(32, 7));
+  const session = JSON.parse(decrypt(claim.body.encrypted_session).toString('utf8'));
+  assert.equal(session.email, 'user@example.com');
+  assert.match(session.access_token, /^oat_/);
+  const again = await dispatch('POST', '/api/sync/pairing/poll', {
+    body: { pairing_id: start.body.pairing_id, pairing_secret: start.body.pairing_secret },
+  });
+  assert.equal(again.statusCode, 409);
+
+  const start2 = await dispatch('POST', '/api/sync/pairing/start', {
+    body: { public_key: publicKey, device: { name: 'Late', platform: 'android' } },
+  });
+  advance(6 * 60 * 1000);
+  const expired = await dispatch('POST', '/api/sync/pairing/poll', {
+    body: { pairing_id: start2.body.pairing_id, pairing_secret: start2.body.pairing_secret },
+  });
+  assert.equal(expired.statusCode, 410);
+});

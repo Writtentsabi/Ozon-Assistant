@@ -58,6 +58,7 @@ export const SYNC_LIMITS = Object.freeze({
   accessTokenTtlMs: 15 * 60 * 1000,
   refreshTokenTtlMs: 60 * 24 * 3600 * 1000,
   tombstoneRetentionMs: 90 * 24 * 3600 * 1000,
+  pairingTtlMs: 5 * 60 * 1000,
 });
 
 // scrypt parameters for login passwords. N=32768 (~32 MB per
@@ -351,6 +352,22 @@ const SCHEMA = [
      used_at timestamptz,
      created_at timestamptz NOT NULL DEFAULT now()
    )`,
+  `CREATE TABLE IF NOT EXISTS sync_pairing_sessions (
+     id uuid PRIMARY KEY,
+     secret_hash text NOT NULL,
+     public_key text NOT NULL,
+     device_name text NOT NULL DEFAULT '',
+     device_platform text NOT NULL DEFAULT '',
+     account_id uuid REFERENCES sync_accounts(id) ON DELETE CASCADE,
+     approver_device_id uuid,
+     encrypted_master_key text,
+     encrypted_session text,
+     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','claimed')),
+     expires_at timestamptz NOT NULL,
+     created_at timestamptz NOT NULL DEFAULT now()
+   )`,
+  `CREATE INDEX IF NOT EXISTS sync_pairing_expiry_idx
+     ON sync_pairing_sessions (expires_at)`,
   // Metadata-only audit trail: event names + timestamps, never
   // email, IP, or content. No FK on account_id so account
   // deletion can wipe its rows explicitly (and does).
@@ -361,6 +378,57 @@ const SCHEMA = [
      created_at timestamptz NOT NULL DEFAULT now()
    )`,
 ];
+
+
+// ---- QR device pairing crypto -------------------------------------
+// Ephemeral ECDH P-256 -> HKDF-SHA256 -> AES-256-GCM. The server
+// encrypts only the session bundle it mints; the master key blob is
+// encrypted device-to-device and is opaque here.
+export function pairingEncrypt(publicKeyB64, pairingId, plaintext) {
+  const publicKey = crypto.createPublicKey({
+    key: Buffer.from(publicKeyB64, 'base64'), format: 'der', type: 'spki',
+  });
+  const ephemeralPair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const shared = crypto.diffieHellman({ privateKey: ephemeralPair.privateKey, publicKey });
+  const key = Buffer.from(crypto.hkdfSync('sha256', shared,
+    Buffer.from(pairingId), Buffer.from('oxyzen-pair-v1'), 32));
+  const nonce = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  cipher.setAAD(Buffer.from(`oxyzen-pair-v1:${pairingId}`));
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+  const ephemeral = ephemeralPair.publicKey.export({ format: 'der', type: 'spki' });
+  return Buffer.from(JSON.stringify({
+    v: 1,
+    ephemeral_public_key: ephemeral.toString('base64'),
+    nonce: nonce.toString('base64'),
+    ciphertext: ciphertext.toString('base64'),
+  })).toString('base64');
+}
+function parsePairingPublicKey(value) {
+  if (typeof value !== 'string' || value.length > 512) return null;
+  try {
+    const der = Buffer.from(value, 'base64');
+    if (der.length < 80 || der.length > 160 || der.toString('base64') !== value) return null;
+    const key = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+    if (key.asymmetricKeyType !== 'ec'
+        || key.asymmetricKeyDetails?.namedCurve !== 'prime256v1') return null;
+    return value;
+  } catch (_) { return null; }
+}
+function parsePairingBlob(value) {
+  if (typeof value !== 'string' || value.length > 8192) return null;
+  try {
+    const raw = Buffer.from(value, 'base64');
+    if (raw.toString('base64') !== value) return null;
+    const obj = JSON.parse(raw.toString('utf8'));
+    if (!isPlainObject(obj) || obj.v !== 1
+        || !parsePairingPublicKey(obj.ephemeral_public_key)) return null;
+    const nonce = Buffer.from(String(obj.nonce || ''), 'base64');
+    const ciphertext = Buffer.from(String(obj.ciphertext || ''), 'base64');
+    if (nonce.length !== 12 || ciphertext.length < 48 || ciphertext.length > 4096) return null;
+    return value;
+  } catch (_) { return null; }
+}
 
 // ----------------------------------------------------------------
 export function createSyncService(options = {}) {
@@ -815,6 +883,114 @@ export function createSyncService(options = {}) {
       wrapped_keys: await wrappedKeysJson(pool, account.id),
       quotas: quotasJson(),
     });
+  }
+
+
+  async function handlePairingStart(req, res) {
+    const body = isPlainObject(req.body) ? req.body : {};
+    const publicKey = parsePairingPublicKey(body.public_key);
+    if (!publicKey) throw bad('invalid_pairing_key');
+    const device = parseDevice(body.device);
+    await pool.query('DELETE FROM sync_pairing_sessions WHERE expires_at <= $1', [nowIso(now())]);
+    const pairingId = crypto.randomUUID();
+    const secret = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = now() + SYNC_LIMITS.pairingTtlMs;
+    await pool.query(
+      `INSERT INTO sync_pairing_sessions
+       (id, secret_hash, public_key, device_name, device_platform, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [pairingId, sha256Hex(secret), publicKey, device.name, device.platform, nowIso(expiresAt)]);
+    res.status(201).json({
+      pairing_id: pairingId,
+      pairing_secret: secret,
+      expires_at: nowIso(expiresAt),
+      qr_payload: `oxyzen-pair:v1:${pairingId}:${secret}`,
+    });
+  }
+
+  async function pairingRow(body, forUpdateClient = null) {
+    const id = typeof body.pairing_id === 'string' ? body.pairing_id.toLowerCase() : '';
+    const secret = typeof body.pairing_secret === 'string' ? body.pairing_secret : '';
+    if (!UUID_RE.test(id) || secret.length < 32 || secret.length > 128) {
+      throw new SyncError(404, 'pairing_not_found');
+    }
+    const q = forUpdateClient || pool;
+    const found = await q.query(
+      `SELECT * FROM sync_pairing_sessions WHERE id = $1${forUpdateClient ? ' FOR UPDATE' : ''}`, [id]);
+    const row = found.rows[0];
+    if (!row || !crypto.timingSafeEqual(
+      Buffer.from(row.secret_hash), Buffer.from(sha256Hex(secret)))) {
+      throw new SyncError(404, 'pairing_not_found');
+    }
+    if (toMs(row.expires_at) <= now()) throw new SyncError(410, 'pairing_expired');
+    return row;
+  }
+
+  async function handlePairingChallenge(req, res) {
+    const row = await pairingRow(isPlainObject(req.body) ? req.body : {});
+    if (row.status !== 'pending') throw new SyncError(409, 'pairing_already_used');
+    res.json({ public_key: row.public_key, device_name: row.device_name,
+      expires_at: nowIso(toMs(row.expires_at)) });
+  }
+
+  async function handlePairingApprove(req, res) {
+    const body = isPlainObject(req.body) ? req.body : {};
+    const encryptedMasterKey = parsePairingBlob(body.encrypted_master_key);
+    if (!encryptedMasterKey) throw bad('invalid_pairing_blob');
+    const out = await withTx(async (client) => {
+      const row = await pairingRow(body, client);
+      if (row.status !== 'pending') throw new SyncError(409, 'pairing_already_used');
+      await client.query('SELECT id FROM sync_accounts WHERE id = $1 FOR UPDATE',
+        [req.syncAuth.accountId]);
+      const count = await client.query(
+        `SELECT COUNT(*) AS c FROM sync_devices
+         WHERE account_id = $1 AND revoked_at IS NULL`, [req.syncAuth.accountId]);
+      if (Number(count.rows[0].c) >= SYNC_LIMITS.maxDevices) {
+        throw new SyncError(403, 'device_limit', { max_devices: SYNC_LIMITS.maxDevices });
+      }
+      const deviceId = crypto.randomUUID();
+      await client.query(
+        `INSERT INTO sync_devices (id, account_id, name, platform) VALUES ($1,$2,$3,$4)`,
+        [deviceId, req.syncAuth.accountId, row.device_name, row.device_platform]);
+      const tokens = await issueSession(client, req.syncAuth.accountId, deviceId);
+      const sessionBundle = JSON.stringify({
+        account_id: req.syncAuth.accountId,
+        device_id: deviceId,
+        email: req.syncAuth.email,
+        ...tokens,
+      });
+      const encryptedSession = pairingEncrypt(row.public_key, row.id,
+        Buffer.from(sessionBundle, 'utf8'));
+      await client.query(
+        `UPDATE sync_pairing_sessions
+         SET status='approved', account_id=$1, approver_device_id=$2,
+             encrypted_master_key=$3, encrypted_session=$4
+         WHERE id=$5`,
+        [req.syncAuth.accountId, req.syncAuth.deviceId,
+         encryptedMasterKey, encryptedSession, row.id]);
+      await audit(client, req.syncAuth.accountId, 'pairing_approved');
+      return { device_id: deviceId, device_name: row.device_name };
+    });
+    res.json({ ok: true, ...out });
+  }
+
+  async function handlePairingPoll(req, res) {
+    const body = isPlainObject(req.body) ? req.body : {};
+    const out = await withTx(async (client) => {
+      const row = await pairingRow(body, client);
+      if (row.status === 'pending') return { status: 'pending', expires_at: nowIso(toMs(row.expires_at)) };
+      if (row.status !== 'approved') throw new SyncError(409, 'pairing_already_used');
+      await client.query(
+        `UPDATE sync_pairing_sessions
+         SET status='claimed', encrypted_master_key=NULL, encrypted_session=NULL
+         WHERE id=$1`, [row.id]);
+      return {
+        status: 'approved',
+        encrypted_master_key: row.encrypted_master_key,
+        encrypted_session: row.encrypted_session,
+      };
+    });
+    res.status(out.status === 'pending' ? 202 : 200).json(out);
   }
 
   async function handleRefresh(req, res) {
@@ -1400,6 +1576,8 @@ export function createSyncService(options = {}) {
         version: 1,
         collections: SYNC_COLLECTIONS,
         key_methods: SYNC_KEY_METHODS,
+        pairing: 'qr-v1',
+        device_passkey: true,
         registration_open: registrationOpen(),
         email_verification_required: requireVerified(),
         quotas: quotasJson(),
@@ -1407,6 +1585,10 @@ export function createSyncService(options = {}) {
     });
     app.post('/api/sync/register', requireEnabled, registerIp, wrap(handleRegister));
     app.post('/api/sync/login', requireEnabled, authIp, wrap(handleLogin));
+    app.post('/api/sync/pairing/start', requireEnabled, authIp, wrap(handlePairingStart));
+    app.post('/api/sync/pairing/poll', requireEnabled, ipLimiter(120, 60 * 1000), wrap(handlePairingPoll));
+    app.post('/api/sync/pairing/challenge', requireEnabled, requireAuth, sensitiveAcct, wrap(handlePairingChallenge));
+    app.post('/api/sync/pairing/approve', requireEnabled, requireAuth, sensitiveAcct, wrap(handlePairingApprove));
     app.post('/api/sync/refresh', requireEnabled, refreshIp, wrap(handleRefresh));
     // Logout accepts a refresh token in the body (no access
     // token needed) or a Bearer access token.

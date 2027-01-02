@@ -152,3 +152,8 @@ event names + timestamps only.
 `node --test zen-sync.test.js` — DB tests run the real SQL against
 pg-mem when installed (`npm install --no-save pg-mem`), otherwise
 they skip; validation/password/flag-off tests always run.
+
+
+## QR pairing (code 188)
+
+POST /api/sync/pairing/start, /challenge (auth), /approve (auth), /poll. Ephemeral ECDH P-256, HKDF-SHA256, AES-256-GCM, five-minute expiry, one-time claim. Master key is device-to-device ciphertext; session bundle is encrypted to the new device public key.
