@@ -42,7 +42,7 @@ test('H3/M4/M5: RTDN auth, rebind, ON_HOLD in zen-pro', () => {
 
 test('M2: quota gates on quiz/tts/title/weather/news/image', () => {
   for (const kind of ['quiz', 'tts', 'title', 'weather', 'news', 'releaseNotes']) {
-    assert.match(server, new RegExp(`zenProGate\\('${kind}'\\)`), kind);
+    assert.match(server, new RegExp(`zenProGate\\('${kind}'[,)]`), kind);
   }
   assert.match(server, /swapQuotaKind\(req, 'image', res\)/);
 });
@@ -86,6 +86,11 @@ test('L10: package.json lists only imported packages', () => {
   assert.equal(pkg.type, 'module');
   assert.deepEqual(Object.keys(pkg.dependencies).sort(), [
     '@google/genai', 'dotenv', 'express', 'express-rate-limit',
-    'googleapis', 'grammy', 'youtubei.js',
+    'googleapis', 'grammy', 'pg', 'youtubei.js',
   ]);
+  // Exact pins + committed lockfile (2027-01-02 Low).
+  for (const v of Object.values(pkg.dependencies)) {
+    assert.doesNotMatch(v, /^[\^~]/);
+  }
+  assert.ok(fs.existsSync(new URL('./package-lock.json', import.meta.url)));
 });

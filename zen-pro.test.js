@@ -10,11 +10,12 @@ import path from 'path';
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zen-pro-test-'));
 process.env.ZEN_PRO_STORE_FILE = path.join(tmpDir, 'store.json');
 process.env.ZEN_PRO_ENABLED = 'true';
-process.env.ZEN_PRO_SECRET = 'test-secret';
+process.env.ZEN_PRO_SECRET = 'test-secret-that-is-at-least-32-chars-long';
 const sha = (v) => crypto.createHash('sha256').update(String(v)).digest('hex');
 process.env.ZEN_OWNER_CODE_SHA256 = sha('owner-code-123456');
 
 const zp = await import('./zen-pro.js');
+const { flushStore } = await import('./zen-store.js');
 
 function fakeReq({ headers = {}, body = {}, ip = '1.2.3.4', query = {} } = {}) {
   return {
@@ -34,12 +35,14 @@ function fakeRes() {
   };
   return res;
 }
-function runGate(gate, req) {
-  return new Promise((resolve) => {
+async function runGate(gate, req) {
+  const result = await new Promise((resolve) => {
     const res = fakeRes();
     gate(req, res, () => resolve({ res, next: true }));
     if (res.body) resolve({ res, next: false });
   });
+  await flushStore(); // quota file writes are coalesced (M3)
+  return result;
 }
 function readStore() {
   // zen-store.js envelope: {__zenStore:{...}, data:{...}}
@@ -86,7 +89,8 @@ test('quota: reserves, refunds on >=400, 402 when exhausted', async () => {
   assert.equal(next, true);
   assert.equal(readStore().usage[`${month()}:${sha('install-a')}`].summary, 1);
   res.statusCode = 502; res.emitFinish(); // upstream failure refunds
-  assert.equal(readStore().usage[`${month()}:${sha('install-a')}`].summary, 0);
+  await flushStore();
+  assert.equal(readStore().usage[`${month()}:${sha('install-a')}`]?.summary || 0, 0);
 
   for (let i = 0; i < zp.FREE_LIMITS.summary; i += 1) {
     const r = await runGate(gate, fakeReq({ headers: { 'x-zen-install': 'install-a' } }));
@@ -212,20 +216,28 @@ test('entitlement routes read JSON body (Z1 handler level)', async () => {
   const fakeApp = {
     get: (route, ...fns) => { handlers[`GET ${route}`] = fns; },
     post: (route, ...fns) => { handlers[`POST ${route}`] = fns; },
+    use: (route, ...fns) => { handlers[`USE ${route}`] = fns; },
   };
   zp.registerZenProRoutes(fakeApp, () => { throw new Error('no publisher'); });
   const run = async (key, req) => {
     const res = fakeRes();
-    for (const fn of handlers[key]) {
+    const useFns = Object.entries(handlers)
+      .filter(([k]) => k.startsWith('USE ')
+        && key.split(' ')[1].startsWith(k.slice(4)))
+      .flatMap(([, fns]) => fns);
+    for (const fn of [...useFns, ...handlers[key]]) {
       let advanced = false;
       await fn(req, res, () => { advanced = true; });
       if (!advanced) break;
     }
     return res;
   };
-  // Owner by body (dead before Z1 fix).
+  // Owner code: header only (2027-01-02 M4); body is ignored.
   let res = await run('POST /api/entitlement/owner',
     fakeReq({ body: { ownerCode: 'owner-code-123456' } }));
+  assert.equal(res.body.owner, false);
+  res = await run('POST /api/entitlement/owner',
+    fakeReq({ headers: { 'x-zen-owner-code': 'owner-code-123456' } }));
   assert.equal(res.body.owner, true);
   // Verify without Play key: configured-off response, not a
   // spurious "missing token" from an unparsed body.
@@ -236,13 +248,18 @@ test('entitlement routes read JSON body (Z1 handler level)', async () => {
   // H3 RTDN: unauthenticated -> 401 (Zen Pro on, Play key set);
   // with the shared secret + our packageName -> ack 204.
   process.env.PLAY_STORE_KEY_JSON = '{}';
-  process.env.RTDN_SHARED_SECRET = 'rtdn-test-secret';
+  process.env.RTDN_SHARED_SECRET = 'rtdn-test-secret-at-least-32-chars!!';
   const rtdnBody = { message: { data: Buffer.from(JSON.stringify(
     { packageName: 'oxy.ozon.browser' })).toString('base64') } };
   res = await run('POST /api/play/rtdn', fakeReq({ body: rtdnBody }));
   assert.equal(res.statusCode, 401);
+  // Query-string token no longer accepted (H3); header is.
   res = await run('POST /api/play/rtdn', fakeReq({
-    body: rtdnBody, query: { token: 'rtdn-test-secret' } }));
+    body: rtdnBody, query: { token: 'rtdn-test-secret-at-least-32-chars!!' } }));
+  assert.equal(res.statusCode, 401);
+  res = await run('POST /api/play/rtdn', fakeReq({
+    body: rtdnBody,
+    headers: { 'x-rtdn-secret': 'rtdn-test-secret-at-least-32-chars!!' } }));
   assert.equal(res.statusCode, 204);
   delete process.env.RTDN_SHARED_SECRET;
   delete process.env.PLAY_STORE_KEY_JSON;
@@ -253,11 +270,16 @@ test('store export/import routes are owner-only', async () => {
   const fakeApp = {
     get: (route, ...fns) => { handlers[`GET ${route}`] = fns; },
     post: (route, ...fns) => { handlers[`POST ${route}`] = fns; },
+    use: (route, ...fns) => { handlers[`USE ${route}`] = fns; },
   };
   zp.registerZenProRoutes(fakeApp, () => { throw new Error('no publisher'); });
   const run = async (key, req) => {
     const res = fakeRes();
-    for (const fn of handlers[key]) {
+    const useFns = Object.entries(handlers)
+      .filter(([k]) => k.startsWith('USE ')
+        && key.split(' ')[1].startsWith(k.slice(4)))
+      .flatMap(([, fns]) => fns);
+    for (const fn of [...useFns, ...handlers[key]]) {
       let advanced = false;
       await fn(req, res, () => { advanced = true; });
       if (!advanced) break;
@@ -289,10 +311,14 @@ test('store export/import routes are owner-only', async () => {
     headers: { 'x-zen-owner-code': 'owner-code-123456' }, body: { nope: true },
   }));
   assert.equal(res.statusCode, 400);
-  // Status route reports the store backend (owner can verify
-  // DATABASE_URL took effect without seeing any secret).
+  // Status route reports the store backend to the OWNER only
+  // (2027-01-02 M6); anonymous callers do not see it.
   res = await run('GET /api/entitlement/status', fakeReq({}));
-  assert.deepEqual(res.body.store, { backend: 'file', durable: false });
+  assert.equal(res.body.store, undefined);
+  res = await run('GET /api/entitlement/status',
+    fakeReq({ headers: { 'x-zen-owner-code': 'owner-code-123456' } }));
+  assert.equal(res.body.store.backend, 'file');
+  assert.equal(res.body.store.durable, false);
 });
 
 test('M10: private/loopback/LAN URLs are not safe agent targets', () => {
@@ -349,7 +375,7 @@ test('M4: rebind after cooldown moves binding and kills old token', async () => 
   // Age the binding past the cooldown, then rebind succeeds.
   const parsed = JSON.parse(fs.readFileSync(process.env.ZEN_PRO_STORE_FILE, 'utf8'));
   const data = parsed.data || parsed;
-  data.entitlements[sha('token-rebind')].boundAt = Date.now() - 31 * 86400000;
+  data.entitlements[sha('token-rebind')].boundAt = Date.now() - 91 * 86400000;
   fs.writeFileSync(process.env.ZEN_PRO_STORE_FILE, JSON.stringify(data));
   zp._resetStoreCacheForTests();
   const moved = await zp.verifyPurchase(
@@ -359,11 +385,15 @@ test('M4: rebind after cooldown moves binding and kills old token', async () => 
   assert.equal(zp.readEntitlement(ok.entitlement, 'install-a'), null);
 });
 
-test('M6: prune caps within-month usage keys', () => {
+test('M3 (2027-01-02): prune never evicts live usage counters', () => {
   const store = { usage: {}, revoked: {}, entitlements: {} };
-  for (let i = 0; i < 50; i += 1) store.usage[`${month()}:ip:${i}`] = { message: 1 };
+  for (let i = 0; i < 50; i += 1) {
+    store.usage[`${month()}:ip:${sha(`ip-${i}`)}`] = { message: 1 };
+  }
   process.env.ZEN_MAX_USAGE_KEYS = '10';
   zp.pruneStore(store);
   delete process.env.ZEN_MAX_USAGE_KEYS;
-  assert.equal(Object.keys(store.usage).length, 10);
+  // Eviction reset quotas under a key flood; admission overflow
+  // (reserveQuota) bounds growth instead.
+  assert.equal(Object.keys(store.usage).length, 50);
 });
