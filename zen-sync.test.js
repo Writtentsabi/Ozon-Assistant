@@ -624,3 +624,27 @@ dbTest('QR pairing: approve transfers only ciphertext, claim is one-time', async
   });
   assert.equal(expired.statusCode, 410);
 });
+
+dbTest('recovery key rotation replaces wrap and revoke deletes it', async () => {
+  const { dispatch } = await makeService();
+  const reg = await dispatch('POST', '/api/sync/register', { body: registerBody() });
+  const token = reg.body.access_token;
+  const before = (await dispatch('GET', '/api/sync/keys', { token })).body
+    .wrapped_keys.find((k) => k.method === 'recovery');
+  const rotated = await dispatch('PUT', '/api/sync/keys', {
+    token,
+    body: { keys: [{ method: 'recovery', wrapped_key: b64(72),
+      kdf_params: { kdf: 'hkdf-sha256' }, base_version: before.version }] },
+  });
+  assert.equal(rotated.statusCode, 200);
+  const after = (await dispatch('GET', '/api/sync/keys', { token })).body
+    .wrapped_keys.find((k) => k.method === 'recovery');
+  assert.notEqual(after.wrapped_key, before.wrapped_key);
+  assert.equal(after.version, before.version + 1);
+  const revoked = await dispatch('DELETE', '/api/sync/keys/recovery', { token });
+  assert.equal(revoked.statusCode, 200);
+  assert.equal(revoked.body.revoked, true);
+  const keys = (await dispatch('GET', '/api/sync/keys', { token })).body.wrapped_keys;
+  assert.equal(keys.some((k) => k.method === 'recovery'), false);
+  assert.equal(keys.some((k) => k.method === 'password'), true);
+});

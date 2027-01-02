@@ -1214,6 +1214,20 @@ export function createSyncService(options = {}) {
     res.json({ ok: true, keys: updated });
   }
 
+  async function handleDeleteRecoveryKey(req, res) {
+    const deleted = await withTx(async (client) => {
+      await client.query('SELECT id FROM sync_accounts WHERE id = $1 FOR UPDATE',
+        [req.syncAuth.accountId]);
+      const result = await client.query(
+        `DELETE FROM sync_wrapped_keys
+         WHERE account_id = $1 AND method = 'recovery'`,
+        [req.syncAuth.accountId]);
+      await audit(client, req.syncAuth.accountId, 'recovery_key_revoked');
+      return result.rowCount > 0;
+    });
+    res.json({ ok: true, method: 'recovery', revoked: deleted });
+  }
+
   function parseCollection(req) {
     const collection = String(req.params.collection || '');
     if (!SYNC_COLLECTIONS.includes(collection)) {
@@ -1617,6 +1631,9 @@ export function createSyncService(options = {}) {
       wrap(handleGetKeys));
     app.put('/api/sync/keys', requireEnabled, requireAuth,
       requireVerifiedIfConfigured, writeAcct, wrap(handlePutKeys));
+    app.delete('/api/sync/keys/recovery', requireEnabled, requireAuth,
+      requireVerifiedIfConfigured, sensitiveAcct,
+      wrap(handleDeleteRecoveryKey));
     app.post('/api/sync/password/change', requireEnabled, requireAuth,
       sensitiveAcct, wrap(handleChangePassword));
     app.get('/api/sync/export', requireEnabled, requireAuth,
