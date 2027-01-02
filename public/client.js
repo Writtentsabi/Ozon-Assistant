@@ -53,12 +53,45 @@ const i18n = {
 const userLang = navigator.language.startsWith('el') ? 'el': 'en';
 const langData = i18n[userLang];
 
+
+// Safe Markdown: escape first, then format. Raw HTML/scripts from the
+// model stay inert; only http/https/mailto links become clickable.
+function escapeHtml(t){return String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function inlineMd(t){
+  return escapeHtml(t)
+    .replace(/`([^`]+)`/g,'<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')
+    .replace(/(^|[^*])\*([^*\n]+)\*/g,'$1<em>$2</em>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+}
+function renderMarkdown(src){
+  const lines=String(src??'').split('\n'); let html='', list=null, code=false, codeBuf=[];
+  const closeList=()=>{if(list){html+=`</${list}>`;list=null;}};
+  for(const line of lines){
+    if(/^```/.test(line.trim())){ if(code){html+=`<pre><code>${escapeHtml(codeBuf.join('\n'))}</code></pre>`;codeBuf=[];code=false;} else {closeList();code=true;} continue; }
+    if(code){codeBuf.push(line);continue;}
+    const h=line.match(/^(#{1,4})\s+(.*)$/);
+    if(h){closeList();const n=Math.min(4,h[1].length+1);html+=`<h${n}>${inlineMd(h[2])}</h${n}>`;continue;}
+    const ul=line.match(/^\s*[-*•]\s+(.*)$/), ol=line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if(ul||ol){const tag=ul?'ul':'ol'; if(list!==tag){closeList();html+=`<${tag}>`;list=tag;} html+=`<li>${inlineMd((ul||ol)[1])}</li>`;continue;}
+    closeList();
+    if(/^\s*(-{3,}|\*{3,})\s*$/.test(line)){html+='<hr>';continue;}
+    if(line.trim()) html+=`<p>${inlineMd(line)}</p>`;
+  }
+  if(code) html+=`<pre><code>${escapeHtml(codeBuf.join('\n'))}</code></pre>`;
+  closeList(); return html;
+}
+// Thought display mode, same three states as the app setting.
+let thoughtMode=localStorage.getItem('zen_thought_mode')||'hidden';
+if(!['hidden','open','never'].includes(thoughtMode)) thoughtMode='hidden';
+
 // --- DOM ELEMENTS ---
 const promptsContainer = document.querySelector('.prompt-list');
 const searchInput = document.getElementById('search');
 const askButton = document.getElementById('ask');
 const imageButton = document.getElementById('image');
 const fileInput = document.getElementById('image-upload');
+const thoughtsButton = document.getElementById('thoughts');
 
 // --- INITIALIZATION ---
 function initialize() {
@@ -85,7 +118,7 @@ async function sendChat(prompt, base64Image = null, fileName = null) {
 	outputLi.id = 'loading';
 
 	const randomThought = langData.thoughts[Math.floor(Math.random() * langData.thoughts.length)];
-	outputLi.innerHTML = `<div class="thought">${randomThought}</div>`;
+	const loadingThought=document.createElement('div');loadingThought.className='thought';loadingThought.textContent=randomThought;outputLi.appendChild(loadingThought);
 	promptsContainer.appendChild(outputLi);
 	promptsContainer.scrollTo(0, promptsContainer.scrollHeight);
 
@@ -93,7 +126,8 @@ async function sendChat(prompt, base64Image = null, fileName = null) {
 		// Προετοιμασία payload
 		const payload = {
 			prompt: prompt,
-			history: historyArray
+			history: historyArray,
+			thoughts: thoughtMode
 		};
 
 		if (base64Image) {
@@ -115,12 +149,27 @@ async function sendChat(prompt, base64Image = null, fileName = null) {
 		const data = await response.json();
 
 		if (!response.ok) {
-			outputLi.innerHTML = `${langData.error_server} ${data.error || 'Unknown Error'}`;
+			outputLi.textContent = `${langData.error_server} ${data.error || 'Unknown Error'}`;
 			return;
 		}
 
-		// Εμφάνιση απάντησης στο UI
-		outputLi.innerHTML = data.text;
+		// Structured thought field + safe Markdown answer.
+		outputLi.innerHTML = '';
+		if (data.thought && thoughtMode !== 'never') {
+			const details = document.createElement('details');
+			details.className = 'thought';
+			if (thoughtMode === 'open') details.open = true;
+			const summary = document.createElement('summary');
+			summary.textContent = '💭 ' + langData.thought_prefix;
+			const thoughtBody = document.createElement('div');
+			thoughtBody.innerHTML = renderMarkdown(data.thought);
+			details.append(summary, thoughtBody);
+			outputLi.appendChild(details);
+		}
+		const answerBody = document.createElement('div');
+		answerBody.className = 'answer';
+		answerBody.innerHTML = renderMarkdown(data.text || '');
+		outputLi.appendChild(answerBody);
 
 		// Ενημέρωση ιστορικού με δομή 'parts' (μόνο αν δεν υπάρχει σφάλμα)
 		const userText = base64Image ? `${langData.file_prefix}${fileName}${langData.file_suffix}${prompt}`: prompt;
@@ -172,11 +221,11 @@ async function sendChat(prompt, base64Image = null, fileName = null) {
 					data: dataState,
 					function: functionState
 				}
-			}, "*");
+			}, window.location.origin);
 		}
 
 	} catch (error) {
-		outputLi.innerHTML = `${langData.error_network} ${error.message}`;
+		outputLi.textContent = `${langData.error_network} ${error.message}`;
 	} finally {
 		outputLi.removeAttribute('id');
 		searchInput.value = "";
@@ -234,6 +283,14 @@ fileInput.addEventListener('change', async () => {
 	sendChat(prompt, base64Image, file.name);
 	fileInput.value = ""; // Reset το input
 });
+
+thoughtsButton?.addEventListener('click', () => {
+	thoughtMode = thoughtMode === 'hidden' ? 'open' : thoughtMode === 'open' ? 'never' : 'hidden';
+	localStorage.setItem('zen_thought_mode', thoughtMode);
+	thoughtsButton.style.opacity = thoughtMode === 'never' ? '.4' : '1';
+	thoughtsButton.title = thoughtMode;
+});
+if (thoughtsButton) { thoughtsButton.style.opacity = thoughtMode === 'never' ? '.4' : '1'; thoughtsButton.title = thoughtMode; }
 
 // Εκκίνηση κατά τη φόρτωση
 initialize();

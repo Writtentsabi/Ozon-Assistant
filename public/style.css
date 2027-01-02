@@ -30,3 +30,11 @@ a{color:var(--blue)}
 body{height:100dvh;overflow-y:auto}
 .input-widget{bottom:env(safe-area-inset-bottom,0);z-index:10}
 @media(max-height:700px){.zen-header{padding-top:14px}h1{font-size:38px}.subtitle{font-size:19px}}
+
+.answer p{margin:.35em 0}.answer h2,.answer h3,.answer h4,.answer h5{font-family:'Handjet',sans-serif;font-weight:700;color:var(--purple);margin:.7em 0 .3em;line-height:1.15}
+.answer ul,.answer ol{margin:.35em 0;padding-left:1.4em}.answer code{font-family:ui-monospace,monospace;font-size:.82em;background:var(--card2);border:1px solid var(--outline);border-radius:6px;padding:1px 5px;overflow-wrap:anywhere}
+.answer pre{background:var(--card2);border:1px solid var(--outline);border-radius:12px;padding:12px;overflow-x:auto}.answer pre code{border:0;background:none;padding:0}
+.answer hr{border:0;border-top:1px solid var(--outline);margin:12px 0}
+details.thought{border-left:3px solid var(--teal);padding-left:10px;margin-bottom:8px;color:var(--dim);font-style:italic}
+details.thought summary{cursor:pointer;font-style:normal;font-weight:700;min-height:32px;display:flex;align-items:center}
+@media(max-width:480px){.zen-header{padding:16px 14px 4px}h1{font-size:38px}.subtitle{font-size:18px}main{padding:8px 10px}.input-widget{padding:8px;gap:6px}.input-button{flex-basis:46px;width:46px;height:46px}.input-text{font-size:19px;padding:10px 14px}}

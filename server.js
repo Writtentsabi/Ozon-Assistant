@@ -24,6 +24,7 @@ import {
 import { defineDoc, initPersistentStore, flushStore, envNum } from './zen-store.js';
 import { registerSyncRoutes, initSync, closeSync } from './zen-sync.js';
 import { registerPrivacyRoutes } from './zen-privacy.js';
+import { extractThought, withThought, normalizeThoughtMode } from './zen-thought.js';
 import {
 	Bot,
 	webhookCallback
@@ -659,9 +660,10 @@ const SYSTEM_INSTRUCTION = `${OXYZEN_FEATURES}
 Your name is Zen, you are the personal assistant for the OxyZen Browser.
 
 CORE RULES:
-1. Every response MUST consist of two distinct sections:
-- <div class="thought">...your reasoning...</div>
-- FINAL RESPONSE in HTML (p, ul, strong, a).
+1. Every response MUST start with your brief reasoning wrapped EXACTLY like this, then the final response:
+[[ZEN_THOUGHT]]...your reasoning...[[/ZEN_THOUGHT]]
+FINAL RESPONSE (Markdown or HTML p, ul, strong, a).
+Never use <div class="thought">, <thought> tags or a "Thought:" heading instead of the markers.
 2. Do NOT wrap your entire response inside markdown code blocks. Return pure raw string.
 3. Whenever you describe or indicate voice tone, emotion, delivery, or vocal style, format it strictly in square brackets as "[περιγραφή]" (for example: [ήρεμα], [ενθουσιωδώς], [φιλικά], [σοβαρά]).
 4. LOCATION HONESTY: you run on a server (Frankfurt, Germany). That is NEVER the user's location. Only use device coordinates explicitly included in the current request as the user's position. If none are included, say plainly that you cannot see the device GPS and ask the user for a place name or to allow location permission for OxyZen. Never invent or guess the user's location.`;
@@ -1691,7 +1693,18 @@ const validateChatBody = (req, res, next) => {
 	}
 	return next();
 };
-app.post('/api/chat', endpointLimiter(30), validateChatBody,
+// Structured thought: every /api/chat JSON payload leaves with a
+// separate `thought` field (zen-thought.js normalises marker/div/tag/
+// fence/JSON variants); mode 'never' drops it server-side.
+const thoughtResponse = (req, res, next) => {
+	const mode = normalizeThoughtMode(req.body?.thoughts);
+	req.zenThoughtMode = mode;
+	const originalJson = res.json.bind(res);
+	res.json = (payload) => originalJson(withThought(payload, mode));
+	next();
+};
+
+app.post('/api/chat', endpointLimiter(30), validateChatBody, thoughtResponse,
 	// YouTube quota only for a real extractable video link, not
 	// any prompt merely mentioning youtube.com. Weighted by
 	// prompt/history/images (audit H2): a 20k prompt + 4 images
@@ -2097,10 +2110,13 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 				text: userPromptText || ''
 			}]
 		});
+		const split = extractThought(modelText);
 		currentEntry.messages.push({
 			role: 'model',
 			parts: [{
-				text: modelText
+				text: split.text,
+				...(split.thought && req.zenThoughtMode !== 'never'
+					? { thought: split.thought } : {})
 			}]
 		});
 
@@ -2179,6 +2195,11 @@ app.post('/api/chat', endpointLimiter(30), validateChatBody,
 			})}\n\n`);
 		}
 
+		const splitStream = extractThought(fullText);
+		res.write(`data: ${JSON.stringify({
+			final: true, text: splitStream.text,
+			thought: req.zenThoughtMode === 'never' ? '' : splitStream.thought
+		})}\n\n`);
 		res.write(`data: [DONE]\n\n`);
 		res.end();
 		// Truncated/empty streams are not charged and not saved
@@ -3830,8 +3851,7 @@ const fallbackParts = messageParts
 response = await sendTelegramChatOnce(fallbackParts);
 }
 
-let cleanResponse = response.text
-.replace(/<div class="thought">[\s\S]*?<\/div>/gi, '')
+let cleanResponse = extractThought(response.text).text
 .replace(/<\/?[^>]+(>|$)/g, '')
 .trim();
 
@@ -4061,8 +4081,7 @@ console.error("Failed to create TTS cache dir:", e?.message || "unknown");
 const ttsInFlight = new Map(); // cacheKey -> Promise<Buffer> (dedupe)
 
 function sanitizeTextForTts(rawText) {
-return String(rawText)
-.replace(/<div class="thought">[\s\S]*?<\/div>/gi, ' ')
+return extractThought(rawText).text
 .replace(/<\/?[^>]+(>|$)/g, ' ')
 .replace(/\s+/g, ' ')
 .trim();
