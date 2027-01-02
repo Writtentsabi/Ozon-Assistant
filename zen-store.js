@@ -465,7 +465,9 @@ export async function flushStore() {
   }
 }
 
-function sslOption(url) {
+// Exported for zen-sync.js: account sync must follow exactly
+// the same Postgres TLS rules as the document store.
+export function sslOption(url) {
   const mode = (process.env.ZEN_DB_SSL || '').trim().toLowerCase();
   const host = url.hostname.toLowerCase();
   const local = host === 'localhost' || host === '127.0.0.1' || host === '::1';

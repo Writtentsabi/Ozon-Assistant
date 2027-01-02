@@ -22,6 +22,7 @@ import {
   isSafeHttpUrl, escapeHtml, globalCostAllows
 } from './zen-pro.js';
 import { defineDoc, initPersistentStore, flushStore, envNum } from './zen-store.js';
+import { registerSyncRoutes, initSync, closeSync } from './zen-sync.js';
 import {
 	Bot,
 	webhookCallback
@@ -220,8 +221,11 @@ const limiter = rateLimit( {
 	standardHeaders: true,
 	legacyHeaders: false,
 	// Owner/Pro are not throttled by the shared-IP ceiling;
-	// per-endpoint limiters still apply where set.
-	skip: (req) => isOwner(req) || isProRequest(req),
+	// per-endpoint limiters still apply where set. /api/sync
+	// has its own per-endpoint IP+account limiters in
+	// zen-sync.js (sync polling would exhaust this ceiling).
+	skip: (req) => isOwner(req) || isProRequest(req)
+		|| req.path.startsWith('/api/sync'),
 	message: {
 		error: "Too many requests from this IP, please try again after 15 minutes."
 	}
@@ -282,6 +286,7 @@ app.use('/api/github-webhook', preParserLimiter(30));
 app.use('/api/telegram', preParserLimiter(240));
 app.use('/api/play/rtdn', preParserLimiter(30));
 app.use('/api/entitlement', preParserLimiter(60));
+app.use('/api/sync', preParserLimiter(300));
 app.use('/api/chat', express.json({ limit: '10mb' })); // base64 images
 app.use('/api/agent/step', express.json({ limit: '2mb' }));
 app.use('/api/github-webhook', express.json({
@@ -293,6 +298,9 @@ app.use('/api/entitlement/verify', express.json({ limit: '16kb' }));
 app.use('/api/summarize', express.json({ limit: '256kb' }));
 app.use('/api/entitlement/store-import', express.json({ limit: '16mb' }));
 app.use('/api/telegram', express.json({ limit: '1mb' }));
+// Sync batches carry up to 1 MB of ciphertext (base64 inflates
+// it to ~1.4 MB of JSON); zen-sync.js enforces the real caps.
+app.use('/api/sync', express.json({ limit: '2mb' }));
 app.use(express.json({
 	limit: '512kb',
 	verify: (req, res, buf) => {
@@ -307,6 +315,11 @@ app.use((err, req, res, next) => {
 	return next(err);
 });
 registerZenProRoutes(app, getAndroidPublisherClient);
+// Account sync (Phase 1): routes always registered, but every
+// one answers 503 sync_disabled until ZEN_SYNC_ENABLED=true
+// AND DATABASE_URL is set AND the Postgres schema init
+// succeeded. No file fallback for accounts, ever.
+registerSyncRoutes(app);
 
 let releaseNotesCache = { at: 0, data: null };
 async function fetchLatestReleaseNotes() {
@@ -4395,12 +4408,19 @@ app.use((err, req, res, next) => {
 // SIGTERM (Render deploy/restart) flush queued Postgres writes
 // before exiting so the last quota/revocation/chat writes land.
 await initPersistentStore();
+// Sync init never throws and never blocks boot for long: if
+// Postgres is unreachable the routes stay 503 and retry in
+// the background (see zen-sync.js requireEnabled).
+await Promise.race([
+	initSync(),
+	new Promise((r) => setTimeout(r, 15000)),
+]);
 hydrateTelegramChats();
 for (const signal of ['SIGTERM', 'SIGINT']) {
 	process.on(signal, async () => {
 		try {
 			await Promise.race([
-				flushStore(),
+				Promise.all([flushStore(), closeSync()]),
 				new Promise((r) => setTimeout(r, 5000)),
 			]);
 		} catch (_) { }
